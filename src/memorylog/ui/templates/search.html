@@ -3,17 +3,33 @@
 {% block content %}
 <form id="search-form" class="search-form">
   <input id="q" type="search" placeholder="Palabras a buscar (todas deben aparecer; «term*» busca por prefijo)" required autofocus>
-  <select id="kind">
+  <select id="kind" aria-label="Tipo">
     <option value="all">Todo</option>
     <option value="title">Títulos de ventana</option>
     <option value="audio">Audio</option>
     <option value="ocr">Texto en pantalla</option>
   </select>
+  <input id="app" type="text" placeholder="App (ej. teams, code)" aria-label="Filtrar por aplicación">
+  <select id="sort" aria-label="Ordenar por">
+    <option value="recent">Más recientes</option>
+    <option value="relevance">Relevancia</option>
+  </select>
   <label>Desde <input id="start" type="date"></label>
   <label>Hasta <input id="end" type="date"></label>
-  <button type="submit">Buscar</button>
+  <button type="submit" class="primary">Buscar</button>
 </form>
+<div class="toolbar search-presets">
+  <div class="tabs" role="group" aria-label="Rango de fechas">
+    <button type="button" data-date-preset="today" class="tab">Hoy</button>
+    <button type="button" data-date-preset="7" class="tab">7 días</button>
+    <button type="button" data-date-preset="30" class="tab">30 días</button>
+    <button type="button" data-date-preset="all" class="tab active">Todo</button>
+  </div>
+</div>
 <p id="count" class="muted"></p>
 <ol id="results" class="results"></ol>
+<div class="load-more-wrap">
+  <button id="load-more" type="button" hidden>Cargar más</button>
+</div>
 {% endblock %}
 {% block scripts %}<script src="/static/search.js"></script>{% endblock %}

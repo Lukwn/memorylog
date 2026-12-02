@@ -2,11 +2,49 @@
 
 from __future__ import annotations
 
+import logging
+import re
 import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 from memorylog.db.schema import connect, migrate
+from memorylog.logging_setup import describe_error
 from memorylog.models import Activity
+from memorylog.timeutil import to_local
+
+log = logging.getLogger(__name__)
+_SQL_CHUNK = 400
+
+
+@dataclass(frozen=True)
+class PurgeSummary:
+    sessions: int = 0
+    screenshots: int = 0
+    audio_segments: int = 0
+    meetings: int = 0
+    fts_rows: int = 0
+    files_removed: int = 0
+    dry_run: bool = True
+
+    @property
+    def total_rows(self) -> int:
+        return self.sessions + self.screenshots + self.audio_segments + self.meetings
+
+
+def _chunks(items: list, size: int = _SQL_CHUNK):
+    for i in range(0, len(items), size):
+        yield items[i : i + size]
+
+
+def _matches_process(candidate: str | None, proc_low: str) -> bool:
+    if not candidate:
+        return False
+    low = candidate.strip().lower()
+    if low == proc_low:
+        return True
+    stem = proc_low.removesuffix(".exe")
+    return bool(stem) and (low == stem or low.removesuffix(".exe") == stem)
 
 
 class Store:
@@ -66,11 +104,12 @@ class Store:
                 "UPDATE window_sessions SET closed = 1 WHERE closed = 0"
             ).rowcount
 
-    def open_meeting(self, start_ts: int, app: str) -> int:
+    def open_meeting(self, start_ts: int, app: str, service: str | None = None) -> int:
         with self._lock, self._conn:
             return self._conn.execute(
-                "INSERT INTO meetings (start_ts, end_ts, app, closed) VALUES (?, ?, ?, 0)",
-                (start_ts, start_ts, app),
+                "INSERT INTO meetings (start_ts, end_ts, app, service, closed)"
+                " VALUES (?, ?, ?, ?, 0)",
+                (start_ts, start_ts, app, service),
             ).lastrowid
 
     def touch_meeting(self, meeting_id: int, end_ts: int, closed: bool = False) -> None:
@@ -232,4 +271,265 @@ class Store:
         with self._lock, self._conn:
             self._conn.executemany(
                 "UPDATE screenshots SET file_path = NULL WHERE id = ?", [(i,) for i in ids]
+            )
+
+    def prune_ocr_text(self, cutoff_ts: int) -> int:
+        """Remove OCR text and FTS entries for screenshots older than `cutoff_ts`."""
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT id FROM screenshots"
+                " WHERE ts < ? AND (ocr_text IS NOT NULL OR ocr_state = 'done')",
+                (cutoff_ts,),
+            ).fetchall()
+            shot_ids = [r["id"] for r in rows]
+            if not shot_ids:
+                return 0
+            for batch in _chunks(shot_ids):
+                ph = ",".join("?" * len(batch))
+                self._conn.execute(
+                    f"DELETE FROM search_fts WHERE kind = 'ocr' AND ref_id IN ({ph})", batch
+                )
+                self._conn.execute(
+                    f"UPDATE screenshots SET ocr_text = NULL, ocr_state = 'none'"
+                    f" WHERE id IN ({ph})",
+                    batch,
+                )
+            return len(shot_ids)
+
+    def purge(
+        self,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        process: str | None = None,
+        pattern: str | None = None,
+        *,
+        dry_run: bool = True,
+        data_root: Path | None = None,
+    ) -> PurgeSummary:
+        """Delete matching rows across all tables, search_fts, and disk files.
+
+        Requires at least one filter (refuses an unfiltered wipe). Runs in dry-run
+        mode by default and only mutates DB/disk when `dry_run=False`.
+        """
+        proc_low = process.strip().lower() if process and process.strip() else None
+        rx = re.compile(pattern) if pattern else None
+        if start_ms is None and end_ms is None and proc_low is None and rx is None:
+            raise ValueError("Indica al menos un filtro (--from, --to, --process o --pattern).")
+        if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+            raise ValueError("Rango vacío: --to debe ser posterior a --from.")
+
+        def _time_where(start_col: str, end_col: str) -> tuple[str, list[object]]:
+            clauses: list[str] = []
+            params: list[object] = []
+            if start_ms is not None:
+                clauses.append(f"{end_col} > ?")
+                params.append(start_ms)
+            if end_ms is not None:
+                clauses.append(f"{start_col} < ?")
+                params.append(end_ms)
+            return (" AND ".join(clauses) if clauses else "1=1"), params
+
+        with self._lock:
+            # 1. Window sessions
+            w_sql, w_params = _time_where("start_ts", "end_ts")
+            sess_rows = self._conn.execute(
+                f"SELECT id, process_name, window_title FROM window_sessions WHERE {w_sql}",
+                w_params,
+            ).fetchall()
+            session_ids: list[int] = []
+            for r in sess_rows:
+                if proc_low and not _matches_process(r["process_name"], proc_low):
+                    continue
+                if rx and not (
+                    rx.search(r["window_title"] or "") or rx.search(r["process_name"] or "")
+                ):
+                    continue
+                session_ids.append(r["id"])
+            session_id_set = set(session_ids)
+
+            # 2. Screenshots (including any screenshot linked to a matched session)
+            s_clauses: list[str] = []
+            s_params: list[object] = []
+            if start_ms is not None:
+                s_clauses.append("s.ts >= ?")
+                s_params.append(start_ms)
+            if end_ms is not None:
+                s_clauses.append("s.ts < ?")
+                s_params.append(end_ms)
+            s_where = " AND ".join(s_clauses) if s_clauses else "1=1"
+            shot_rows = self._conn.execute(
+                "SELECT s.id, s.file_path, s.window_session_id, s.ocr_text,"
+                " w.process_name, w.window_title"
+                " FROM screenshots s"
+                " LEFT JOIN window_sessions w ON w.id = s.window_session_id"
+                f" WHERE {s_where}",
+                s_params,
+            ).fetchall()
+            shot_ids: list[int] = []
+            shot_paths: list[str] = []
+            for r in shot_rows:
+                linked = r["window_session_id"] in session_id_set
+                if not linked:
+                    if proc_low and not _matches_process(r["process_name"], proc_low):
+                        continue
+                    if rx and not (
+                        rx.search(r["ocr_text"] or "") or rx.search(r["window_title"] or "")
+                    ):
+                        continue
+                shot_ids.append(r["id"])
+                if r["file_path"]:
+                    shot_paths.append(r["file_path"])
+
+            # 3. Audio segments
+            a_sql, a_params = _time_where("start_ts", "end_ts")
+            audio_rows = self._conn.execute(
+                "SELECT id, start_ts, source, source_process, transcript, chunk_key, fts_rowid"
+                f" FROM audio_segments WHERE {a_sql}",
+                a_params,
+            ).fetchall()
+            audio_ids: list[int] = []
+            audio_fts_rowids: list[int] = []
+            audio_no_rowid_ids: list[int] = []
+            audio_chunks: dict[str, int] = {}
+            for r in audio_rows:
+                if proc_low:
+                    is_mic_query = proc_low in ("mic", "micrófono", "microfono")
+                    if not (
+                        _matches_process(r["source_process"], proc_low)
+                        or (is_mic_query and r["source"] == "mic")
+                    ):
+                        continue
+                if rx and not rx.search(r["transcript"] or ""):
+                    continue
+                audio_ids.append(r["id"])
+                if r["fts_rowid"] is not None:
+                    audio_fts_rowids.append(r["fts_rowid"])
+                else:
+                    audio_no_rowid_ids.append(r["id"])
+                audio_chunks.setdefault(r["chunk_key"], r["start_ts"])
+
+            # 4. Meetings
+            m_sql, m_params = _time_where("start_ts", "end_ts")
+            meet_rows = self._conn.execute(
+                f"SELECT id, app, service, title, notes FROM meetings WHERE {m_sql}", m_params
+            ).fetchall()
+            meeting_ids: list[int] = []
+            for r in meet_rows:
+                if proc_low and not (
+                    _matches_process(r["app"], proc_low) or _matches_process(r["service"], proc_low)
+                ):
+                    continue
+                if rx and not any(
+                    rx.search(r[col] or "") for col in ("app", "service", "title", "notes")
+                ):
+                    continue
+                meeting_ids.append(r["id"])
+
+            # 5. Count matching FTS rows
+            fts_count = 0
+            for batch in _chunks(session_ids):
+                ph = ",".join("?" * len(batch))
+                fts_count += self._conn.execute(
+                    f"SELECT count(*) FROM search_fts WHERE kind = 'title' AND ref_id IN ({ph})",
+                    batch,
+                ).fetchone()[0]
+            for batch in _chunks(shot_ids):
+                ph = ",".join("?" * len(batch))
+                fts_count += self._conn.execute(
+                    f"SELECT count(*) FROM search_fts WHERE kind = 'ocr' AND ref_id IN ({ph})",
+                    batch,
+                ).fetchone()[0]
+            for batch in _chunks(audio_fts_rowids):
+                ph = ",".join("?" * len(batch))
+                fts_count += self._conn.execute(
+                    f"SELECT count(*) FROM search_fts WHERE rowid IN ({ph})", batch
+                ).fetchone()[0]
+            for batch in _chunks(audio_no_rowid_ids):
+                ph = ",".join("?" * len(batch))
+                fts_count += self._conn.execute(
+                    f"SELECT count(*) FROM search_fts WHERE kind = 'audio' AND ref_id IN ({ph})",
+                    batch,
+                ).fetchone()[0]
+
+            # 6. Collect matching files on disk (screenshot JPEGs + archived raw WAVs)
+            files_to_remove: list[Path] = []
+            if data_root is not None:
+                for rel in shot_paths:
+                    p = data_root / rel
+                    if p.is_file():
+                        files_to_remove.append(p)
+                audio_id_set = set(audio_ids)
+                for chunk_key, start_ts in audio_chunks.items():
+                    # Only remove archived WAV if all segments from that chunk are purged.
+                    remaining = self._conn.execute(
+                        "SELECT id FROM audio_segments WHERE chunk_key = ?", (chunk_key,)
+                    ).fetchall()
+                    if all(r["id"] in audio_id_set for r in remaining):
+                        day_str = f"{to_local(start_ts):%Y-%m-%d}"
+                        wav = data_root / "audio" / day_str / f"{chunk_key}.wav"
+                        if wav.is_file():
+                            files_to_remove.append(wav)
+
+            if dry_run:
+                return PurgeSummary(
+                    sessions=len(session_ids),
+                    screenshots=len(shot_ids),
+                    audio_segments=len(audio_ids),
+                    meetings=len(meeting_ids),
+                    fts_rows=fts_count,
+                    files_removed=len(files_to_remove),
+                    dry_run=True,
+                )
+
+            with self._conn:
+                for batch in _chunks(session_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(
+                        f"DELETE FROM search_fts WHERE kind = 'title' AND ref_id IN ({ph})", batch
+                    )
+                for batch in _chunks(shot_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(
+                        f"DELETE FROM search_fts WHERE kind = 'ocr' AND ref_id IN ({ph})", batch
+                    )
+                    self._conn.execute(f"DELETE FROM screenshots WHERE id IN ({ph})", batch)
+                for batch in _chunks(audio_fts_rowids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(f"DELETE FROM search_fts WHERE rowid IN ({ph})", batch)
+                for batch in _chunks(audio_no_rowid_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(
+                        f"DELETE FROM search_fts WHERE kind = 'audio' AND ref_id IN ({ph})", batch
+                    )
+                for batch in _chunks(audio_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(f"DELETE FROM audio_segments WHERE id IN ({ph})", batch)
+                for batch in _chunks(session_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(
+                        f"UPDATE screenshots SET window_session_id = NULL"
+                        f" WHERE window_session_id IN ({ph})",
+                        batch,
+                    )
+                    self._conn.execute(f"DELETE FROM window_sessions WHERE id IN ({ph})", batch)
+                for batch in _chunks(meeting_ids):
+                    ph = ",".join("?" * len(batch))
+                    self._conn.execute(f"DELETE FROM meetings WHERE id IN ({ph})", batch)
+
+            removed_files = 0
+            for path in files_to_remove:
+                try:
+                    path.unlink(missing_ok=True)
+                    removed_files += 1
+                except OSError as exc:
+                    log.warning("purge could not remove file: %s", describe_error(exc))
+
+            return PurgeSummary(
+                sessions=len(session_ids),
+                screenshots=len(shot_ids),
+                audio_segments=len(audio_ids),
+                meetings=len(meeting_ids),
+                fts_rows=fts_count,
+                files_removed=removed_files,
+                dry_run=False,
             )

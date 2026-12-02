@@ -49,3 +49,22 @@ class AudioSegmentRow:
     @property
     def duration_ms(self) -> int:
         return max(0, self.end_ts - self.start_ts)
+
+
+@dataclass(frozen=True)
+class MeetingRow:
+    id: int
+    start_ts: int
+    end_ts: int
+    app: str
+    closed: bool
+    service: str | None = None
+    title: str | None = None
+    notes: str | None = None
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, self.end_ts - self.start_ts)
+
+
+Meeting = MeetingRow

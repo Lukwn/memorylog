@@ -61,17 +61,22 @@ Sin servidor Git, el código se puede llevar en un solo fichero:
 
 ```powershell
 uv run memorylog daemon          # colector con icono en la bandeja
-uv run memorylog timeline        # línea de tiempo de hoy en la consola
+uv run memorylog timeline        # línea de tiempo de hoy en la consola (--all para día completo)
 uv run memorylog export          # regenera el Markdown de hoy
 uv run memorylog ui              # interfaz web (también desde la bandeja)
 uv run memorylog ocr status      # estado del OCR de las capturas
+uv run memorylog doctor          # diagnóstico (config, BD, OCR, audio, disco)
+uv run memorylog db stats        # filas por tabla y uso de disco (o `db vacuum` para compactar)
+uv run memorylog purge --help    # borrado retroactivo filtrado (simulación por defecto; `--apply` borra)
+uv run memorylog mcp-config      # fragmentos MCP listos para Claude Code, Claude Desktop y Antigravity
 uv run memorylog config-path     # dónde está config.toml
 ```
 
-**Los cambios en `config.toml` se aplican solos.** El daemon revisa el fichero cada 10 s.
-Si el cambio es válido, se recarga sin cerrarse y lo avisa en la bandeja. Si no lo es,
-mantiene la configuración anterior y te indica qué campo falla. Cambiar `data_dir` sí
-requiere reiniciar.
+**Los cambios en `config.toml` se aplican solos.** El daemon revisa el fichero cada 10 s
+con **recarga granular**: exclusiones, capturas, timeline, exportación y retención se
+aplican en caliente sin cortar sesiones ni reiniciar Whisper; solo se reinician audio, OCR
+o el atajo si cambias su sección concreta. Si el cambio no es válido, mantiene la
+configuración anterior y te indica qué campo falla. Cambiar `data_dir` sí requiere reiniciar.
 
 `memorylog daemon` no escribe nada en la consola (todo va a `logs\daemon.log`) y la
 deja ocupada mientras funciona. Para pararlo: **Salir** en el icono, o `Ctrl+C` en la
@@ -191,6 +196,13 @@ screen_processes = ["ms-teams.exe"]   # Teams nuevo; el clásico era "Teams.exe"
   a la aplicación.
 - **Qué aplicación sonaba**: se mide el nivel de cada sesión de audio de Windows (pycaw)
   y se anota la que más sonó.
+- **Batería, afinidad híbrida y vigilancia del worker**: en portátil con batería,
+  `battery_mode` (`"throttle"` por defecto, `"pause"` o `"full"`) reduce los hilos a
+  `battery_cpu_threads` o difiere la transcripción sin dejar de capturar; `cpu_affinity`
+  (`"auto"`, `"efficiency"` o `"performance"`) permite fijar el worker a E-cores o P-cores
+  en CPUs híbridas; `max_spool_mb` (500 MB) acota el disco de `audio_spool\`; `worker_stall_s`
+  (300 s) reinicia el worker si queda bloqueado; y `echo_prefilter` descarta el eco acústico
+  puro del micrófono antes de transcribirlo.
 - **Robustez**: los trozos pendientes sobreviven a reinicios. Si cambias de auriculares a
   altavoces, la captura se reabre sola en unos 5 s. El proceso de transcripción se cierra
   a los 5 minutos sin trabajo para liberar memoria.
@@ -245,12 +257,19 @@ tras 30 minutos sin uso (`[ui] idle_exit_min`). Si ya está abierta, solo abre o
   miniatura de la captura. Puedes ampliar con la rueda o arrastrando, y usar el teclado:
   ←/→ cambian de día, +/− hacen zoom y Esc vuelve a la jornada. Al hacer clic en un
   instante se ven la captura, su texto OCR, la ventana y el audio de ese momento.
+- **Reuniones**: listado dedicado de llamadas detectadas con filtro por fechas,
+  transcripción completa agrupada por interlocutor, capturas de la llamada, edición local
+  de **título** y **notas** y botón **Copiar Markdown**.
 - **Semana**: una fila por día en bloques de 5 minutos, coloreados por la aplicación
   dominante, con las reuniones marcadas y el tiempo activo de cada día. Al hacer clic en
   un día se abre su vista Día.
-- **Buscar**: en títulos, audio y texto de pantalla, con filtro por tipo y fechas. Cada
-  resultado lleva a ese instante en la vista Día.
-- **Ajustes**: formulario con todas las opciones. Guarda en `config.toml` **conservando
+- **Buscar**: en títulos, audio y texto de pantalla, con filtro por tipo, aplicación,
+  ordenación (`Recientes` / `Relevancia`), atajos de fecha, agrupación `×N` y paginación.
+  Cada resultado lleva a ese instante en la vista Día.
+- **Estado**: actividad del colector, reunión en curso, cola de audio y OCR, y desglose de
+  uso de disco.
+- **Ajustes**: formulario con descripciones en español, selectores de modelos/idiomas
+  locales y sección plegable *Opciones avanzadas*. Guarda en `config.toml` **conservando
   tus comentarios**, valida antes de escribir, y el daemon lo aplica en unos 10 s.
 
 Seguridad, pensada frente a otros programas del equipo y páginas web abiertas en el
@@ -283,9 +302,13 @@ En `%LOCALAPPDATA%\memorylog\` (se puede cambiar con `[storage] data_dir`):
 | `ui.json` | puerto y token de la interfaz mientras está abierta |
 | `logs\` | `daemon.log`, `mcp.log`, `audio-worker.log` y `ui.log`, rotados (5 × 1 MB) |
 
-**Retención**: una vez al día se borran las imágenes con más de `screenshot_days` días
-(7 por defecto) y, si se conserva el audio, los WAV con más de `raw_audio_days`. Las
-sesiones, los títulos y las transcripciones se conservan.
+**Retención y borrado retroactivo**: una vez al día se borran las imágenes con más de
+`screenshot_days` días (7 por defecto) y, si se conserva el audio, los WAV con más de
+`raw_audio_days`. Opcionalmente `[retention] ocr_text_days` (0 = conservar siempre) purga
+el texto OCR antiguo de la base de datos y de FTS5. Si olvidaste excluir una ventana o
+tramo sensible, `memorylog purge --from ... --to ... --process ... --pattern ...` simula el
+borrado y `--apply` lo ejecuta en todas las tablas, FTS5 y ficheros en disco. Para revisar
+o compactar la BD: `memorylog db stats` y `memorylog db vacuum`.
 
 ## Conexión con Claude y otros clientes (MCP)
 
@@ -297,7 +320,8 @@ claude mcp add --scope user memorylog -- C:\Git\memorylog\.venv\Scripts\python.e
 
 Si conectas varios clientes MCP (por ejemplo, Claude Code, Claude Desktop y Antigravity),
 asigna a cada uno un cursor propio con `--cursor` (o la variable `MEMORYLOG_CURSOR`) para
-que `get_pending` y `mark_processed` no se pisen entre sí:
+que `get_pending` y `mark_processed` no se pisen entre sí. Ejecuta `uv run memorylog mcp-config`
+para imprimir los fragmentos listos para copiar y pegar:
 
 ```powershell
 C:\Git\memorylog\.venv\Scripts\python.exe -m memorylog mcp --cursor antigravity
@@ -322,7 +346,7 @@ colector no esté en marcha, pero entonces no hay datos nuevos.
 | `get_stats(start, end?, group_by="app")` | Totales agregados de actividad, reuniones y audio agrupados por aplicación (`app`, con porcentajes), por día (`day`) o por hora local (`hour`). |
 | `get_status()` | Estado del colector (en marcha/en pausa/detenido y último latido), reunión activa, cola de audio pendiente y contadores de OCR. |
 | `get_pending(limit=200, after?, cursor?)` | Lo registrado después del cursor indicado (por defecto el del servidor), con extractos del audio nuevo. **No avanza el cursor.** Termina con `up_to:` y, si hay más, indica el `after` para la página siguiente. |
-| `search(query, start?, end?, kind?)` | Búsqueda de texto completo en títulos (🪟), transcripciones (♪) y texto de pantalla (🖼), sin distinguir tildes. `kind=title\|audio\|screen` filtra por tipo. Los resultados casi idénticos y seguidos se agrupan (`×N`). `term*` busca por prefijo. |
+| `search(query, start?, end?, kind?, app?, sort?, after?)` | Búsqueda de texto completo en títulos (🪟), transcripciones (♪) y texto de pantalla (🖼), sin distinguir tildes. Admite `"frases exactas"` y prefijos `term*`, filtro `kind=title\|audio\|screen`, filtro `app`, orden `sort=recent\|relevance` (BM25), agrupación `×N` y paginación con `after`. |
 | `mark_processed(up_to, cursor?)` | Avanza el cursor. Es idempotente, nunca retrocede y nunca supera la hora actual ni el inicio de la sesión en curso. El audio se marca por id, así que lo que se transcribe con retraso sigue apareciendo como pendiente. |
 
 **Paginación**: si un rango largo (por ejemplo, una semana) no cabe en una respuesta,
@@ -346,9 +370,12 @@ Totales: Code.exe 1h30m · chrome.exe 50m · OUTLOOK.EXE 21m
 Audio: 35m de voz transcrita
 ```
 
-Los bloques de menos de 15 s se agrupan como "cambios breves" y los huecos de más de un
-minuto sin datos (colector parado) aparecen como `[sin datos]`. Cada respuesta tiene como
-máximo 8000 caracteres (`[timeline] max_output_chars`); si hay más, se pagina.
+Los bloques de menos de 15 s se agrupan como "cambios breves" (los vistazos breves
+`A → B (<15 s) → A` se absorben en `A` con `[timeline] fold_micro_switches = true`), el
+audio dentro de una reunión `📞` se resume bajo su propia línea con enlace a
+`get_meeting_transcript`, y los huecos de más de un minuto sin datos (colector parado)
+aparecen como `[sin datos]`. Cada respuesta tiene como máximo 8000 caracteres
+(`[timeline] max_output_chars`); si hay más, se pagina.
 
 ## Exportación a Markdown
 

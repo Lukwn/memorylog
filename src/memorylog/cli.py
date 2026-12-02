@@ -55,6 +55,25 @@ def _parser() -> argparse.ArgumentParser:
     ui.add_argument("--no-browser", action="store_true", help="no abrir el navegador")
     ocr = sub.add_parser("ocr", help="estado del OCR de las capturas")
     ocr.add_argument("action", choices=["status"])
+    purge = sub.add_parser(
+        "purge", help="borra datos grabados por rango, proceso o patrón (simulación por defecto)"
+    )
+    purge.add_argument("--from", dest="from_ts", default=None, help="inicio ISO 8601 o YYYY-MM-DD")
+    purge.add_argument("--to", dest="to_ts", default=None, help="fin ISO 8601 o YYYY-MM-DD")
+    purge.add_argument("--process", default=None, help="nombre del ejecutable (ej. chrome.exe)")
+    purge.add_argument("--pattern", default=None, help="expresión regular sobre títulos/OCR/audio")
+    purge.add_argument(
+        "--apply", action="store_true", help="ejecutar el borrado definitivo (sin esto solo simula)"
+    )
+    db = sub.add_parser("db", help="estadísticas y mantenimiento de la base de datos")
+    db_sub = db.add_subparsers(dest="db_command", required=True)
+    db_sub.add_parser("stats", help="tamaño, filas por tabla y uso de disco")
+    db_sub.add_parser("vacuum", help="compacta la base de datos (VACUUM + optimize)")
+    sub.add_parser("doctor", help="diagnóstico de configuración, BD, OCR, audio y disco")
+    sub.add_parser(
+        "mcp-config",
+        help="muestra fragmentos MCP para Claude Code, Claude Desktop y Antigravity",
+    )
     return p
 
 
@@ -65,6 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "config-path":
         print(config_path)
         return 0
+
+    if args.command == "mcp-config":
+        return _mcp_config_command()
+
+    if args.command == "doctor":
+        return _doctor_command(config_path)
 
     if args.command == "autostart":
         from memorylog.collector import autostart
@@ -150,6 +175,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "ocr":
         return _ocr_status(settings)
+
+    if args.command == "purge":
+        return _purge_command(args, settings)
+
+    if args.command == "db":
+        return _db_command(args, settings)
 
     return 1
 
@@ -327,6 +358,329 @@ def _audio_worker(settings) -> int:
         return whisper_transcriber(models.load(settings.paths.models, cfg), cfg)
 
     run_worker(Spool(settings.paths.audio_spool), factory, cfg.worker_idle_exit_s)
+    return 0
+
+
+def _fmt_bytes(n: int) -> str:
+    value = float(max(0, n))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if value < 1024 or unit == "TB":
+            return f"{int(value)} B" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{n} B"
+
+
+def _dir_bytes(path: Path) -> int:
+    if not path.is_dir():
+        return 0
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _file_bytes(path: Path) -> int:
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _purge_command(args, settings) -> int:
+    import re
+
+    from memorylog.db.store import Store
+    from memorylog.timeutil import parse_time
+
+    try:
+        start_ms = parse_time(args.from_ts) if args.from_ts else None
+        end_ms = parse_time(args.to_ts, is_end=True) if args.to_ts else None
+    except ValueError:
+        _print("Fecha no válida: usa ISO 8601 o YYYY-MM-DD.")
+        return 2
+    if not settings.paths.db.exists():
+        _print("Aún no existe la base de datos: no hay nada que borrar.")
+        return 0
+    store = Store(settings.paths.db)
+    try:
+        summary = store.purge(
+            start_ms=start_ms,
+            end_ms=end_ms,
+            process=args.process,
+            pattern=args.pattern,
+            dry_run=not args.apply,
+            data_root=settings.paths.root,
+        )
+    except (ValueError, re.error) as exc:
+        _print(f"Filtro no válido: {exc}")
+        return 2
+    finally:
+        store.close()
+
+    verb = "Se borrarían" if summary.dry_run else "Borrados"
+    lines = [
+        f"{verb}:",
+        f"  sesiones de ventana: {summary.sessions}",
+        f"  capturas: {summary.screenshots}",
+        f"  segmentos de audio: {summary.audio_segments}",
+        f"  reuniones: {summary.meetings}",
+        f"  entradas de búsqueda (FTS): {summary.fts_rows}",
+        f"  ficheros en disco: {summary.files_removed}",
+    ]
+    if summary.dry_run:
+        if summary.total_rows or summary.fts_rows or summary.files_removed:
+            lines.append("Simulación (sin cambios). Añade --apply para borrar definitivamente.")
+        else:
+            lines.append("Sin coincidencias para los filtros indicados.")
+    _print("\n".join(lines))
+    return 0
+
+
+def _db_command(args, settings) -> int:
+    import sqlite3
+
+    from memorylog.db.queries import Reader
+    from memorylog.db.schema import connect
+    from memorylog.timeutil import to_local
+
+    db_path = settings.paths.db
+    if not db_path.exists():
+        _print("Aún no existe la base de datos.")
+        return 0
+
+    if args.db_command == "stats":
+        reader = Reader(db_path)
+        try:
+            stats = reader.db_stats()
+        finally:
+            reader.close()
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        shm_path = db_path.with_name(db_path.name + "-shm")
+        db_b = _file_bytes(db_path)
+        wal_b = _file_bytes(wal_path)
+        shm_b = _file_bytes(shm_path)
+        dirs = {
+            "capturas": _dir_bytes(settings.paths.screenshots),
+            "cola de audio": _dir_bytes(settings.paths.audio_spool),
+            "audio archivado": _dir_bytes(settings.paths.audio_archive),
+            "modelos Whisper": _dir_bytes(settings.paths.models),
+            "exportación diaria": _dir_bytes(settings.paths.daily),
+            "logs": _dir_bytes(settings.paths.logs),
+        }
+        total_b = db_b + wal_b + shm_b + sum(dirs.values())
+        span = "sin registros"
+        if stats["earliest_ts"] is not None and stats["latest_ts"] is not None:
+            e = to_local(stats["earliest_ts"])
+            la = to_local(stats["latest_ts"])
+            span = f"{e:%Y-%m-%d %H:%M} → {la:%Y-%m-%d %H:%M}"
+        lines = [
+            f"Base de datos: {db_path} (esquema v{stats['schema_version']})",
+            f"  tamaño: {_fmt_bytes(db_b)} · WAL: {_fmt_bytes(wal_b)} · SHM: {_fmt_bytes(shm_b)}",
+            f"  rango: {span}",
+            "Filas por tabla:",
+            f"  window_sessions: {stats['window_sessions']}",
+            f"  screenshots: {stats['screenshots']}",
+            f"  audio_segments: {stats['audio_segments']}",
+            f"  meetings: {stats['meetings']}",
+            f"  search_fts: {stats['search_fts']}",
+            f"  cursors: {stats['cursors']}",
+            "Uso de disco en carpeta de datos:",
+            *[f"  {k}: {_fmt_bytes(v)}" for k, v in dirs.items()],
+            f"  total estimado: {_fmt_bytes(total_b)}",
+        ]
+        _print("\n".join(lines))
+        return 0
+
+    if args.db_command == "vacuum":
+        wal_path = db_path.with_name(db_path.name + "-wal")
+        before = _file_bytes(db_path) + _file_bytes(wal_path)
+        conn = connect(db_path)
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("VACUUM")
+            conn.execute("PRAGMA optimize")
+        except sqlite3.OperationalError:
+            _print(
+                "La base de datos está ocupada (cierra el colector antes de ejecutar `db vacuum`)."
+            )
+            return 1
+        finally:
+            conn.close()
+        after = _file_bytes(db_path) + _file_bytes(wal_path)
+        saved = max(0, before - after)
+        _print(
+            f"Compactación completada: {_fmt_bytes(before)} → {_fmt_bytes(after)}"
+            f" (liberados {_fmt_bytes(saved)})."
+        )
+        return 0
+
+    return 1
+
+
+def _doctor_command(config_path: Path) -> int:
+    import shutil
+    import sqlite3
+    import tomllib
+
+    from pydantic import ValidationError
+
+    from memorylog.audio import models
+    from memorylog.audio.spool import Spool
+    from memorylog.db.queries import Reader
+    from memorylog.db.schema import SCHEMA_VERSION
+    from memorylog.timeutil import fmt_duration, now_ms
+
+    lines: list[str] = ["Diagnóstico de memorylog:"]
+    ok = True
+
+    try:
+        settings = load_settings(config_path, create=False)
+        exists_note = "presente" if config_path.exists() else "no existe (valores por defecto)"
+        lines.append(f"  [OK] Configuración ({config_path}, {exists_note})")
+    except (ValidationError, tomllib.TOMLDecodeError, OSError) as exc:
+        ok = False
+        detail = type(exc).__name__
+        if isinstance(exc, ValidationError):
+            err = exc.errors()[0]
+            where = ".".join(str(p) for p in err.get("loc", ()))
+            detail = f"{where}: {err.get('msg', 'valor no válido')}"
+        lines.append(f"  [ERROR] Configuración ({config_path}): {detail}")
+        _print("\n".join(lines))
+        return 1
+
+    db_path = settings.paths.db
+    if db_path.exists():
+        try:
+            reader = Reader(db_path)
+            try:
+                stats = reader.db_stats()
+                chk = reader._conn.execute("PRAGMA quick_check").fetchone()[0]
+                last = reader.last_activity_ts()
+                ocr_counts = reader.ocr_counts()
+            finally:
+                reader.close()
+            db_size = _file_bytes(db_path) + _file_bytes(db_path.with_name(db_path.name + "-wal"))
+            if chk == "ok":
+                v_note = f"v{stats['schema_version']}" + (
+                    f" (pendiente migrar a v{SCHEMA_VERSION})"
+                    if stats["schema_version"] < SCHEMA_VERSION
+                    else ""
+                )
+                lines.append(
+                    f"  [OK] Base de datos: {v_note} · {_fmt_bytes(db_size)}"
+                    f" · {stats['window_sessions']} sesiones · {stats['audio_segments']} audio"
+                    f" · {stats['meetings']} reuniones"
+                )
+            else:
+                ok = False
+                lines.append("  [ERROR] Base de datos: fallo de integridad (PRAGMA quick_check)")
+            if last is not None:
+                age = max(0, now_ms() - last)
+                state = "en marcha" if age < 60_000 else f"detenido hace {fmt_duration(age)}"
+                lines.append(f"  [INFO] Colector: {state}")
+        except sqlite3.Error as exc:
+            ok = False
+            lines.append(f"  [ERROR] Base de datos: {type(exc).__name__}")
+            ocr_counts = {}
+    else:
+        lines.append(f"  [AVISO] Base de datos aún no creada ({db_path})")
+        ocr_counts = {}
+
+    try:
+        from memorylog.ocr.engine import available_languages
+
+        langs = available_languages()
+    except Exception:
+        langs = []
+    if settings.ocr.enabled:
+        tag = "OK" if langs else "AVISO"
+        lang_txt = ", ".join(langs) if langs else "ninguno instalado"
+        pend = ocr_counts.get("pending", 0)
+        lines.append(
+            f"  [{tag}] OCR de Windows: idioma '{settings.ocr.language}'"
+            f" · instalados: {lang_txt} · pendientes: {pend}"
+        )
+    else:
+        lines.append("  [INFO] OCR de Windows: desactivado en configuración")
+
+    if settings.audio.enabled:
+        present = models.is_present(settings.paths.models, settings.audio.model)
+        tag = "OK" if present else "AVISO"
+        spool_dir = settings.paths.audio_spool
+        spool_stats = (
+            Spool(spool_dir).stats()
+            if spool_dir.is_dir()
+            else {"pending_chunks": 0, "pending_seconds": 0, "awaiting_ingest": 0}
+        )
+        spool_mb = _dir_bytes(spool_dir) / (1024 * 1024)
+        lines.append(
+            f"  [{tag}] Audio: modelo '{settings.audio.model}'"
+            f" ({'presente' if present else 'NO descargado'})"
+            f" · cola: {spool_stats['pending_chunks']} trozos"
+            f" ({spool_mb:.1f} / {settings.audio.max_spool_mb} MB)"
+        )
+    else:
+        lines.append("  [INFO] Audio: desactivado en configuración")
+
+    try:
+        from memorylog.collector import autostart
+
+        auto_s = "activado" if autostart.is_enabled() else "desactivado"
+        menu_s = "creado" if autostart.start_menu_enabled() else "no creado"
+        lines.append(f"  [INFO] Integración Windows: arranque {auto_s} · menú Inicio {menu_s}")
+    except Exception:
+        lines.append("  [INFO] Integración Windows: no disponible")
+
+    target_dir = settings.paths.root if settings.paths.root.exists() else settings.paths.root.parent
+    try:
+        free_b = shutil.disk_usage(target_dir).free
+        data_b = _dir_bytes(settings.paths.root)
+        lines.append(
+            f"  [OK] Disco ({settings.paths.root}): usados {_fmt_bytes(data_b)}"
+            f" · libres {_fmt_bytes(free_b)}"
+        )
+    except OSError:
+        lines.append(f"  [AVISO] Disco: no se pudo consultar espacio en {target_dir}")
+
+    _print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def _mcp_config_command() -> int:
+    import json
+
+    py = str(Path(sys.executable).resolve())
+
+    def _entry(cursor_name: str) -> dict:
+        return {
+            "command": py,
+            "args": ["-m", "memorylog", "mcp", "--cursor", cursor_name],
+        }
+
+    claude_desktop = json.dumps(
+        {"mcpServers": {"memorylog": _entry("claude-desktop")}}, indent=2, ensure_ascii=False
+    )
+    antigravity = json.dumps(
+        {"mcpServers": {"memorylog": _entry("antigravity")}}, indent=2, ensure_ascii=False
+    )
+    lines = [
+        "Configuración MCP recomendada (usa python.exe para no bloquear memorylog.exe",
+        "y un --cursor distinto por cliente para no pisar get_pending/mark_processed):",
+        "",
+        "1. Claude Code (CLI):",
+        f'   claude mcp add --scope user memorylog -- "{py}" -m memorylog mcp --cursor claude',
+        "",
+        "2. Claude Desktop (%APPDATA%\\Claude\\claude_desktop_config.json):",
+        claude_desktop,
+        "",
+        "3. Antigravity (configuración MCP):",
+        antigravity,
+    ]
+    _print("\n".join(lines))
     return 0
 
 

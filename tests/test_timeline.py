@@ -149,3 +149,64 @@ def test_to_local_is_tz_aware_and_handles_epoch_zero():
 def test_render_header_whole_day_on_dst_fallback():
     start, end = day_bounds(date(2026, 10, 25))
     assert render_header(start, end, {}) == "2026-10-25 00:00–24:00"
+
+
+def test_micro_switch_folding_merges_brief_glances_but_never_states():
+    rows = [
+        row(0, 10, proc="code.exe", title="a.py"),
+        row(10, 10.1, proc="chrome.exe", title="docs"),  # 6 s < 15 s
+        row(10.1, 20, proc="code.exe", title="b.py"),
+        row(20, 20.1, proc="WindowsTerminal.exe", title="pwsh"),  # 6 s < 15 s
+        row(20.1, 30, proc="code.exe", title="a.py"),
+    ]
+    folded = build_blocks(rows, 15_000, fold_micro_switches=True)
+    assert len(folded) == 1
+    assert folded[0].process == "code.exe"
+    assert folded[0].duration_ms == 30 * MIN
+
+    unfolded = build_blocks(rows, 15_000, fold_micro_switches=False)
+    assert [b.kind for b in unfolded] == ["app", "brief", "app", "brief", "app"]
+
+    # Excluded / idle states must NEVER be absorbed into surrounding app blocks.
+    with_excl = [
+        row(0, 10, proc="code.exe", title="a.py"),
+        row(10, 10.1, state="excluded"),
+        row(10.1, 20, proc="code.exe", title="a.py"),
+    ]
+    kept = build_blocks(with_excl, 15_000, fold_micro_switches=True)
+    assert [b.kind for b in kept] == ["app", "brief", "app"]
+    assert kept[1].apps == ["[actividad excluida]"]
+
+
+def test_render_timeline_collapses_meeting_audio_under_meeting_line():
+    m = MeetingRow(
+        id=7,
+        start_ts=T0,
+        end_ts=T0 + 20 * MIN,
+        app="chrome",
+        closed=True,
+        service="Google Meet",
+        title="Planificación Q4",
+    )
+    in_meeting = [
+        AudioSegmentRow(
+            1, T0 + 1 * MIN, T0 + 2 * MIN, "system", "chrome.exe", "Hola equipo", "es", 0.9
+        ),
+        AudioSegmentRow(
+            2, T0 + 2 * MIN, T0 + 3 * MIN, "mic", None, "Buenos días a todos", "es", 0.9
+        ),
+    ]
+    outside = [
+        AudioSegmentRow(
+            3, T0 + 30 * MIN, T0 + 31 * MIN, "system", "vlc.exe", "Vídeo suelto", "es", 0.9
+        )
+    ]
+    text = render_timeline([], T0, T0 + 40 * MIN, CFG, audio=in_meeting + outside, meetings=[m])
+    lines = text.splitlines()
+    meet_lines = [ln for ln in lines if "📞" in ln]
+    standalone_audio = [ln for ln in lines if "♪" in ln and "📞" not in ln]
+    assert len(meet_lines) == 1
+    assert "reunión (Google Meet · chrome) — Planificación Q4" in meet_lines[0]
+    assert "get_meeting_transcript(7)" in meet_lines[0]
+    assert "Hola equipo" in meet_lines[0]
+    assert len(standalone_audio) == 1 and "Vídeo suelto" in standalone_audio[0]

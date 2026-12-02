@@ -53,7 +53,14 @@ async function refresh() {
   setState("collector-state",
     c.active ? STATE_TEXT[c.state] || "Activo" : "Sin actividad reciente",
     c.active && c.state !== "paused" ? "ok" : "warn");
-  fillList("collector-list", [["Última actividad registrada", ago(c.last_activity, now)]]);
+  const activeMeetings = c.active_meetings || [];
+  const meetingText = activeMeetings.length
+    ? activeMeetings.map((m) => `${m.service || meetingName(m.app)} (desde ${m.start_time})`).join(", ")
+    : "ninguna";
+  fillList("collector-list", [
+    ["Última actividad registrada", ago(c.last_activity, now)],
+    ["Reunión activa", meetingText],
+  ]);
 
   const a = body.audio;
   if (!a.enabled) {
@@ -99,7 +106,46 @@ async function refresh() {
     ["Con error / imagen ya borrada", `${n("error")} / ${n("missing")}`],
     ["Anteriores al OCR", String(n("none"))],
   ]);
+
+  const d = body.disk;
+  if (d) {
+    setState("disk-total", formatBytes(d.total_bytes), "muted");
+    fillList("disk-list", [
+      ["Base de datos (SQLite + WAL)", formatBytes(d.db_bytes)],
+      ["Capturas de pantalla", formatBytes(d.screenshots_bytes)],
+      ["Cola de audio pendiente", formatBytes(d.audio_spool_bytes)],
+      ["Archivo de audio (WAV)", formatBytes(d.audio_archive_bytes)],
+      ["Modelos de Whisper", formatBytes(d.models_bytes)],
+    ]);
+  }
 }
 
-refresh();
-setInterval(refresh, 5000);
+let pollTimer = null;
+
+function startPolling() {
+  if (pollTimer !== null) return;
+  pollTimer = setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 5000);
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPolling();
+  } else {
+    refresh();
+    startPolling();
+  }
+});
+
+if (!document.hidden) {
+  refresh();
+  startPolling();
+}

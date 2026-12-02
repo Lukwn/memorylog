@@ -48,6 +48,45 @@ def test_normalise_and_similarity():
     assert similarity(PAGE_A, PAGE_B) == 0
 
 
+def test_normalise_filters_symbol_noise_but_keeps_short_tokens():
+    noisy = "Informe\n|\n•\n--\n...\n×\n[]\nOK\nSí\nNo\n42\n5€\nVentas 12.500 €"
+    assert normalise(noisy, 500) == "Informe\nOK\nSí\nNo\n42\n5€\nVentas 12.500 €"
+
+
+def test_bgra_direct_path_for_in_memory_and_fallback_files(store, tmp_path):
+    from PIL import Image
+
+    from memorylog.ocr.worker import image_to_bgra
+
+    # Verify raw BGRA byte order from RGB input
+    rgb = Image.new("RGB", (2, 1), (10, 20, 30))
+    w, h, raw = image_to_bgra(rgb)
+    assert (w, h) == (2, 1) and len(raw) == 8 and list(raw[:4]) == [30, 20, 10, 255]
+
+    class BgraRecordingOcr:
+        def __init__(self):
+            self.frames = []
+
+        def recognize(self, image_bytes):
+            raise AssertionError("legacy BMP recognize() should not be called")
+
+        def recognize_bgra(self, width, height, bgra):
+            self.frames.append((width, height, len(bgra)))
+            return f"pantalla {len(self.frames)}\nlínea única {len(self.frames)}"
+
+    engine = BgraRecordingOcr()
+    worker = OcrWorker(store, tmp_path, OcrConfig(), lambda: engine)
+    s1 = add_shot(store, tmp_path, T0, "mem")
+    add_shot(store, tmp_path, T0 + MIN, "disk")
+    worker.submit(s1, 1, noise_image(1, (1920, 1080)))
+    assert worker.run_once() == 2
+    assert engine.frames == [
+        (1920, 1080, 1920 * 1080 * 4),
+        (2560, 1920, 2560 * 1920 * 4),
+    ]
+    assert [state for _, state, _ in states(store)] == ["done", "done"]
+
+
 def test_worker_states_and_dedup(store, tmp_path, caplog):
     caplog.set_level(logging.DEBUG)
     root = tmp_path

@@ -43,3 +43,46 @@ def test_purge_is_idempotent(store, tmp_path):
     _make_shot(store, tmp_path, T0 - 10 * DAY, "2026-09-20/old")
     assert purge_screenshots(store, tmp_path, days=7, now=T0) == 1
     assert purge_screenshots(store, tmp_path, days=7, now=T0) == 0
+
+
+def test_purge_ocr_text_calls_store_and_respects_zero_days():
+    from memorylog.collector.retention import purge_ocr_text
+
+    seen = []
+
+    class FakeStore:
+        def prune_ocr_text(self, cutoff_ts: int) -> int:
+            seen.append(cutoff_ts)
+            return 7
+
+    assert purge_ocr_text(FakeStore(), days=0, now=T0) == 0
+    assert seen == []
+    assert purge_ocr_text(FakeStore(), days=30, now=T0) == 7
+    assert seen == [T0 - 30 * DAY]
+    # Store without prune_ocr_text is a safe no-op
+    assert purge_ocr_text(object(), days=30, now=T0) == 0
+
+
+def test_maintenance_once_prunes_ocr_text_when_configured(tmp_path, caplog):
+    import logging
+
+    from conftest import FakeGrabber, FakeProbe
+
+    from memorylog.collector.daemon import Collector
+    from memorylog.config import Settings
+    from memorylog.db.store import Store
+
+    caplog.set_level(logging.INFO)
+    s = Settings(storage={"data_dir": tmp_path / "data"}, export={"enabled": False})
+    s.paths.ensure()
+    store = Store(s.paths.db)
+    pruned_cutoffs: list[int] = []
+    store.prune_ocr_text = lambda cutoff: (pruned_cutoffs.append(cutoff), 4)[1]
+    # Support both before and after RetentionConfig.ocr_text_days lands in config.py
+    object.__setattr__(s.retention, "ocr_text_days", 14)
+
+    collector = Collector(s, store, FakeProbe(), FakeGrabber, clock=lambda: T0)
+    collector.maintenance_once(T0)
+    assert pruned_cutoffs == [T0 - 14 * DAY]
+    assert "ocr retention: 4 texts pruned" in caplog.text
+    store.close()

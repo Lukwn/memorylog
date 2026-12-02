@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Reuniones{% endblock %}
+{% block content %}
+<section class="toolbar">
+  <label>Desde <input id="m-start" type="date"></label>
+  <label>Hasta <input id="m-end" type="date"></label>
+  <button id="m-filter" type="button">Filtrar</button>
+  <div class="tabs" role="group" aria-label="Rango rápido">
+    <button type="button" data-preset="7" class="tab">7 días</button>
+    <button type="button" data-preset="30" class="tab">30 días</button>
+    <button type="button" data-preset="all" class="tab active">Todas</button>
+  </div>
+  <span id="m-count" class="muted"></span>
+</section>
+
+<div class="meetings-layout">
+  <section id="meetings-list" class="meetings-list" aria-label="Lista de reuniones"></section>
+  <section id="meeting-detail" class="meeting-detail" hidden>
+    <div class="meeting-detail-head">
+      <div>
+        <h2 id="md-heading"></h2>
+        <p id="md-meta" class="muted"></p>
+      </div>
+      <div class="meeting-detail-actions">
+        <a id="md-day-link" class="btn-link" href="/day">Ver en día</a>
+        <button id="md-copy-md" type="button">Copiar Markdown</button>
+      </div>
+    </div>
+
+    <form id="md-meta-form" class="meeting-meta-form">
+      <label class="field-stack">
+        <span>Título</span>
+        <input id="md-title" type="text" maxlength="200" placeholder="Añade un título a esta reunión…">
+      </label>
+      <label class="field-stack">
+        <span>Notas</span>
+        <textarea id="md-notes" rows="3" maxlength="10000" placeholder="Decisiones, puntos clave, siguientes pasos…"></textarea>
+      </label>
+      <div class="meeting-meta-bar">
+        <button id="md-save" type="submit" class="primary">Guardar</button>
+        <span id="md-save-status" role="status"></span>
+      </div>
+    </form>
+
+    <div id="md-shots-wrap" hidden>
+      <h3>Capturas durante la reunión</h3>
+      <div id="md-shots" class="meeting-shots"></div>
+    </div>
+
+    <div class="section-head">
+      <h3>Transcripción</h3>
+      <button id="md-copy-transcript" type="button" class="btn-subtle">Copiar transcripción</button>
+    </div>
+    <div id="md-transcript" class="meeting-transcript"></div>
+  </section>
+</div>
+
+<div id="m-lightbox" class="lightbox" role="dialog" aria-modal="true" hidden>
+  <div class="lightbox-inner">
+    <div class="lightbox-bar">
+      <button id="mlb-prev" type="button">◀ Anterior</button>
+      <span id="mlb-caption" class="muted"></span>
+      <button id="mlb-next" type="button">Siguiente ▶</button>
+      <button id="mlb-close" type="button" class="link">Cerrar (Esc)</button>
+    </div>
+    <img id="mlb-img" alt="">
+  </div>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/meetings.js"></script>{% endblock %}

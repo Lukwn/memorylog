@@ -35,6 +35,7 @@ const state = {
   view: null,
   cursor: null,
   derived: null,
+  detail: null,
 };
 
 const chart = document.getElementById("chart");
@@ -139,7 +140,9 @@ function workGroups(data) {
     }
   }
   close();
-  for (const m of data.meetings) out.push({ type: "meeting", start: m.start, end: m.end, app: m.app });
+  for (const m of data.meetings) {
+    out.push({ type: "meeting", id: m.id, start: m.start, end: m.end, app: m.app, service: m.service, title: m.title });
+  }
   return out.sort((a, b) => a.start - b.start || (a.type === "meeting" ? -1 : 1));
 }
 
@@ -584,9 +587,19 @@ function renderList(vs, ve) {
       continue;
     }
     if (g.type === "meeting") {
+      const mLabel = g.title ? `${g.title} (${g.service || g.app})` : `Reunión (${g.service || g.app})`;
+      const openLink = g.id
+        ? el("a", {
+            href: `/meetings?id=${g.id}`,
+            class: "meeting-open-link",
+            text: "Ver reunión →",
+            onclick: (ev) => ev.stopPropagation(),
+          })
+        : null;
       box.append(el("div", { class: "group meeting-row", onclick: () => showDetail(Math.round((g.start + g.end) / 2)) },
         el("span", { class: "time", text: time }), el("span", { class: "dur", text: dur }),
-        el("span", { text: `📞 Reunión (${g.app})` })));
+        el("span", { text: `📞 ${mLabel}` }),
+        openLink));
       continue;
     }
     const apps = topEntries(g.apps, 3);
@@ -670,12 +683,79 @@ function renderQuickExclusions(session) {
   actions.hidden = false;
 }
 
-async function showDetail(ts) {
-  state.cursor = ts;
+const lightboxEl = document.getElementById("lightbox");
+
+function renderLightbox(shot) {
+  if (!shot || !shot.url) {
+    lightboxEl.hidden = true;
+    return;
+  }
+  const img = document.getElementById("lb-img");
+  img.setAttribute("src", shot.url);
+  img.setAttribute("alt", `Captura de las ${shot.time}`);
+  document.getElementById("lb-caption").textContent = `${shot.time} · monitor ${shot.monitor}`;
+  document.getElementById("lb-prev").disabled = !shot.prev_id;
+  document.getElementById("lb-next").disabled = !shot.next_id;
+  const monBox = document.getElementById("lb-monitors");
+  monBox.replaceChildren();
+  const mons = shot.monitors || [];
+  if (mons.length > 1) {
+    for (const m of mons) {
+      monBox.append(el("button", {
+        type: "button",
+        class: `btn-subtle${m.id === shot.id ? " active" : ""}`,
+        text: `Monitor ${m.monitor}`,
+        onclick: () => showDetail(m.ts, m.id),
+      }));
+    }
+  }
+}
+
+function openLightbox() {
+  const shot = state.detail?.shot;
+  if (!shot || !shot.url) return;
+  renderLightbox(shot);
+  lightboxEl.hidden = false;
+}
+
+function closeLightbox() {
+  lightboxEl.hidden = true;
+}
+
+function buildDetailMarkdown(detail) {
+  const s = detail.session;
+  const win = !s
+    ? "Sin datos de ventana"
+    : s.state === "active"
+      ? `${prettyApp(s.process)}${s.title ? " — " + s.title : ""}`
+      : STATE_LABELS[s.state] || s.state;
+  const lines = [`## ${state.date} ${detail.time}`, "", `- **Ventana:** ${win}`];
+  if (detail.shot && detail.shot.ocr_text) {
+    lines.push("", "### Texto en pantalla", "", "```text", detail.shot.ocr_text, "```");
+  }
+  if (detail.audio && detail.audio.length) {
+    lines.push("", "### Audio (±1 min)", "");
+    for (const a of detail.audio) {
+      lines.push(`- **${hhmmss(a.start)}–${hhmmss(a.end)} · ${a.who}:** ${a.text}`);
+    }
+  }
+  return lines.join("\n") + "\n";
+}
+
+async function showDetail(ts, shotId = null) {
+  const targetTs = Math.round(ts);
+  state.cursor = targetTs;
   saveUrl();
   updateCursorLine();
-  const { body } = await api(`/api/detail?ts=${ts}`);
-  if (state.cursor !== ts) return;
+  const query = shotId ? `/api/detail?ts=${targetTs}&shot_id=${shotId}` : `/api/detail?ts=${targetTs}`;
+  const { body } = await api(query);
+  if (state.cursor !== targetTs) return;
+  if (body.ts && body.ts !== state.cursor) {
+    state.cursor = body.ts;
+    saveUrl();
+    updateCursorLine();
+  }
+  state.detail = body;
   const panel = document.getElementById("detail");
   panel.hidden = false;
   document.getElementById("detail-time").textContent = body.time;
@@ -686,8 +766,18 @@ async function showDetail(ts) {
   const fig = document.getElementById("detail-shot");
   fig.replaceChildren();
   if (body.shot && body.shot.url) {
-    fig.append(el("img", { src: body.shot.url, alt: `Captura de las ${body.shot.time}` }),
-      el("figcaption", { text: `Captura de las ${body.shot.time} · monitor ${body.shot.monitor}` }));
+    const img = el("img", {
+      src: body.shot.url,
+      alt: `Captura de las ${body.shot.time}`,
+      class: "zoomable",
+      title: "Clic para ampliar",
+      onclick: openLightbox,
+    });
+    const capChildren = [`Captura de las ${body.shot.time} · monitor ${body.shot.monitor}`];
+    if (body.shot.monitors && body.shot.monitors.length > 1) {
+      capChildren.push(` (${body.shot.monitors.length} monitores)`);
+    }
+    fig.append(img, el("figcaption", {}, ...capChildren));
   } else if (body.shot) {
     fig.append(el("p", { class: "muted", text: `Captura de las ${body.shot.time}: imagen ya purgada por la retención.` }));
   } else {
@@ -703,12 +793,15 @@ async function showDetail(ts) {
       el("div", { class: "when", text: `${hhmmss(a.start)}–${hhmmss(a.end)} · ${a.who}` }),
       el("div", { text: a.text })));
   }
+  if (!lightboxEl.hidden) renderLightbox(body.shot);
   panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
 function closeDetail() {
+  closeLightbox();
   document.getElementById("detail").hidden = true;
   state.cursor = null;
+  state.detail = null;
   saveUrl();
   updateCursorLine();
 }
@@ -729,7 +822,40 @@ document.querySelectorAll("[data-list]").forEach((b) => b.addEventListener("clic
   render();
 }));
 document.getElementById("detail-close").addEventListener("click", closeDetail);
+document.getElementById("detail-copy-ocr").addEventListener("click", (ev) => {
+  const txt = state.detail?.shot?.ocr_text || "";
+  copyText(txt || "Sin texto.", ev.currentTarget);
+});
+document.getElementById("detail-copy-audio").addEventListener("click", (ev) => {
+  const items = state.detail?.audio || [];
+  const txt = items.map((a) => `[${hhmmss(a.start)}–${hhmmss(a.end)}] ${a.who}: ${a.text}`).join("\n");
+  copyText(txt || "Sin audio.", ev.currentTarget);
+});
+document.getElementById("detail-copy-md").addEventListener("click", (ev) => {
+  if (!state.detail) return;
+  copyText(buildDetailMarkdown(state.detail), ev.currentTarget);
+});
+document.getElementById("lb-prev").addEventListener("click", () => {
+  const prevId = state.detail?.shot?.prev_id;
+  if (prevId) showDetail(state.cursor || state.detail.ts, prevId);
+});
+document.getElementById("lb-next").addEventListener("click", () => {
+  const nextId = state.detail?.shot?.next_id;
+  if (nextId) showDetail(state.cursor || state.detail.ts, nextId);
+});
+document.getElementById("lb-close").addEventListener("click", closeLightbox);
+lightboxEl.addEventListener("click", (ev) => { if (ev.target === lightboxEl) closeLightbox(); });
 document.addEventListener("keydown", (ev) => {
+  if (!lightboxEl.hidden) {
+    if (ev.key === "Escape") closeLightbox();
+    else if (ev.key === "ArrowLeft" && state.detail?.shot?.prev_id) {
+      showDetail(state.cursor || state.detail.ts, state.detail.shot.prev_id);
+    } else if (ev.key === "ArrowRight" && state.detail?.shot?.next_id) {
+      showDetail(state.cursor || state.detail.ts, state.detail.shot.next_id);
+    } else return;
+    ev.preventDefault();
+    return;
+  }
   if (ev.target.closest("input, select, textarea") || !state.data || !state.view) return;
   const [vs, ve] = state.view;
   if (ev.key === "ArrowLeft") shiftDate(-1);

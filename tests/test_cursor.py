@@ -1,11 +1,12 @@
 import sqlite3
 
+import pytest
 from conftest import MIN, T0
 
 import memorylog.mcp_server as mcp_mod
 from memorylog.config import TimelineConfig
-from memorylog.db.queries import Reader, advance_cursor
-from memorylog.db.schema import MIGRATIONS, SCHEMA_VERSION, connect, migrate
+from memorylog.db.queries import Reader, advance_cursor, update_meeting_meta
+from memorylog.db.schema import MIGRATIONS, SCHEMA_VERSION, _migrate_v6, connect, migrate
 from memorylog.db.store import Store
 from memorylog.mcp_server import Tools
 from memorylog.models import Activity
@@ -176,7 +177,7 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
         (old_id, T0),
     )
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 5
+    assert migrate(conn) == SCHEMA_VERSION == 6
     indexes = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
     }
@@ -215,7 +216,7 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
 
 
 def test_reader_tolerates_unmigrated_v3_and_v4_databases(tmp_path):
-    for target_v in (1, 3, 4):
+    for target_v in (1, 3, 4, 5):
         db = tmp_path / f"v{target_v}.db"
         conn = connect(db)
         for v in range(1, target_v + 1):
@@ -225,7 +226,54 @@ def test_reader_tolerates_unmigrated_v3_and_v4_databases(tmp_path):
         assert r.schema_version == target_v
         assert r.open_meetings() == []
         assert r.meeting(1) is None
+        assert r.meeting_by_id(1) is None
+        assert r.meetings_recent() == []
+        assert r.db_stats()["schema_version"] == target_v
         r.close()
+        assert update_meeting_meta(db, 1, "Título", "Notas") is False
         t = Tools(db_path=db, cfg=TimelineConfig())
         assert "Sin reuniones" in t.get_meetings("2026-09-30")
         assert f"esquema v{target_v}" in t.get_status()
+
+
+def test_schema_v5_to_v6_idempotent_and_meeting_meta(tmp_path):
+    db = tmp_path / "v5.db"
+    conn = connect(db)
+    for v in (1, 2, 3, 4, 5):
+        conn.executescript(f"BEGIN;\n{MIGRATIONS[v]}\nPRAGMA user_version={v};\nCOMMIT;")
+    # Pre-add one column to ensure _migrate_v6 is truly idempotent via PRAGMA table_info.
+    conn.execute("ALTER TABLE meetings ADD COLUMN service TEXT")
+    conn.commit()
+    assert migrate(conn) == 6
+    _migrate_v6(conn)  # calling again is a safe no-op
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
+    assert {"service", "title", "notes"} <= cols
+    conn.close()
+
+    store = Store(db)
+    mid = store.open_meeting(T0, "chrome", service="Google Meet")
+    store.touch_meeting(mid, T0 + 20 * MIN, closed=True)
+    store.close()
+
+    assert update_meeting_meta(db, mid, "  Sprint review  ", "  Acordamos v6  ") is True
+    assert update_meeting_meta(db, 999, "Nope", None) is False
+    with pytest.raises(ValueError):
+        update_meeting_meta(db, mid, "x" * 201, None)
+    with pytest.raises(ValueError):
+        update_meeting_meta(db, mid, None, "y" * 10_001)
+
+    r = Reader(db)
+    m = r.meeting_by_id(mid)
+    assert m is not None
+    assert m.service == "Google Meet"
+    assert m.title == "Sprint review"
+    assert m.notes == "Acordamos v6"
+    assert [x.id for x in r.meetings_recent(limit=10)] == [mid]
+    r.close()
+
+    # Empty whitespace clears title/notes to None.
+    assert update_meeting_meta(db, mid, "   ", "") is True
+    r = Reader(db)
+    m2 = r.meeting_by_id(mid)
+    assert m2 is not None and m2.title is None and m2.notes is None
+    r.close()

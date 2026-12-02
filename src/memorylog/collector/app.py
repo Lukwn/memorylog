@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from memorylog.collector.daemon import Collector
+from memorylog.collector.resources import format_usage_menu, format_usage_short
 from memorylog.config import Settings, load_settings
 from memorylog.db.store import Store
 from memorylog.logging_setup import describe_error
@@ -18,6 +20,7 @@ from memorylog.logging_setup import describe_error
 log = logging.getLogger(__name__)
 
 CONFIG_CHECK_S = 10.0
+USAGE_CHECK_S = 5.0
 
 
 def summarise_config_error(exc: Exception) -> str:
@@ -54,6 +57,7 @@ class DaemonApp:
         collector_factory: Callable[[Settings, Store, bool], Collector],
         hotkey_factory: Callable[[str, Callable[[], None], Callable[[str], None]], object]
         | None = None,
+        resource_sampler=None,
     ) -> None:
         self.settings = settings
         self.config_path = config_path
@@ -61,6 +65,7 @@ class DaemonApp:
         self.store = Store(settings.paths.db)
         self._collector_factory = collector_factory
         self._hotkey_factory = hotkey_factory
+        self._resource_sampler = resource_sampler
         self.collector: Collector | None = None
         self.hotkey = None
         self._lock = threading.RLock()
@@ -132,11 +137,22 @@ class DaemonApp:
         )
         self.hotkey.start()
 
+    def sample_usage(self) -> None:
+        if self._resource_sampler is None or not hasattr(self.tray, "set_usage"):
+            return
+        try:
+            snap = self._resource_sampler.sample()
+        except Exception as exc:
+            log.debug("resource sample failed: %s", describe_error(exc))
+            return
+        self.tray.set_usage(format_usage_short(snap), format_usage_menu(snap))
+
     def start(self, watch_config: bool = True) -> None:
         with self._lock:
             self.collector = self._collector_factory(self.settings, self.store, False)
             self.collector.start()
             self._start_hotkey()
+        self.sample_usage()
         if watch_config:
             self._watcher = threading.Thread(target=self._watch, name="config-watch", daemon=True)
             self._watcher.start()
@@ -151,11 +167,21 @@ class DaemonApp:
             self.store.close()
 
     def _watch(self) -> None:
-        while not self._stop.wait(CONFIG_CHECK_S):
-            try:
-                self.check_config()
-            except Exception as exc:
-                log.error("config watcher error: %s", describe_error(exc))
+        interval = USAGE_CHECK_S if self._resource_sampler is not None else CONFIG_CHECK_S
+        last_config = time.monotonic()
+        while not self._stop.wait(interval):
+            if self._resource_sampler is not None:
+                try:
+                    self.sample_usage()
+                except Exception as exc:
+                    log.debug("resource watcher error: %s", describe_error(exc))
+            now = time.monotonic()
+            if self._resource_sampler is None or now - last_config >= CONFIG_CHECK_S - 0.05:
+                last_config = now
+                try:
+                    self.check_config()
+                except Exception as exc:
+                    log.error("config watcher error: %s", describe_error(exc))
 
     def check_config(self) -> bool:
         """Reload if config.toml changed since the last check. Returns True if reloaded."""
@@ -180,32 +206,56 @@ class DaemonApp:
             self.tray.notify("Cambiar data_dir requiere reiniciar memorylog.")
             return False
         with self._lock:
-            paused = self.is_paused()
-            remaining_s: float | None = None
-            if paused and self.collector is not None:
-                pause_until = getattr(self.collector, "pause_until", None)
-                clock = getattr(self.collector, "clock", None)
-                if pause_until is not None and callable(clock):
-                    rem = (pause_until - clock()) / 1000.0
-                    if rem > 0:
-                        remaining_s = rem
-            old_hotkey = self.settings.hotkey.pause
-            if self.collector is not None:
-                self.collector.stop()
-            if hasattr(self.tray, "set_meeting_active"):
-                self.tray.set_meeting_active(False)
-            if not new.audio.enabled:
-                self.tray.set_audio_status(None)
-            self.settings = new
-            self.collector = self._collector_factory(new, self.store, paused)
-            self.collector.start()
-            if paused and remaining_s is not None and hasattr(self.collector, "pause_for"):
-                self.collector.pause_for(remaining_s)
-            if new.hotkey.pause != old_hotkey:
-                if self.hotkey is not None:
-                    self.hotkey.stop()
-                self._start_hotkey()
-        log.info("configuration reloaded")
+            old = self.settings
+            old_hotkey = old.hotkey.pause
+            restart_hotkey = new.hotkey.pause != old_hotkey
+            if self.collector is not None and hasattr(self.collector, "apply_settings"):
+                restart_audio = (
+                    new.audio != old.audio or new.exclusions.processes != old.exclusions.processes
+                )
+                restart_ocr = new.ocr != old.ocr
+                self.settings = new
+                self.collector.apply_settings(
+                    new, restart_audio=restart_audio, restart_ocr=restart_ocr
+                )
+                if restart_audio and not new.audio.enabled:
+                    self.tray.set_audio_status(None)
+                if restart_hotkey:
+                    if self.hotkey is not None:
+                        self.hotkey.stop()
+                    self._start_hotkey()
+                log.info(
+                    "configuration reloaded (audio=%s, ocr=%s, hotkey=%s)",
+                    restart_audio,
+                    restart_ocr,
+                    restart_hotkey,
+                )
+            else:
+                paused = self.is_paused()
+                remaining_s: float | None = None
+                if paused and self.collector is not None:
+                    pause_until = getattr(self.collector, "pause_until", None)
+                    clock = getattr(self.collector, "clock", None)
+                    if pause_until is not None and callable(clock):
+                        rem = (pause_until - clock()) / 1000.0
+                        if rem > 0:
+                            remaining_s = rem
+                if self.collector is not None:
+                    self.collector.stop()
+                if hasattr(self.tray, "set_meeting_active"):
+                    self.tray.set_meeting_active(False)
+                if not new.audio.enabled:
+                    self.tray.set_audio_status(None)
+                self.settings = new
+                self.collector = self._collector_factory(new, self.store, paused)
+                self.collector.start()
+                if paused and remaining_s is not None and hasattr(self.collector, "pause_for"):
+                    self.collector.pause_for(remaining_s)
+                if restart_hotkey:
+                    if self.hotkey is not None:
+                        self.hotkey.stop()
+                    self._start_hotkey()
+                log.info("configuration reloaded")
         self.tray.refresh()
         self.tray.notify("Configuración aplicada.")
         return True
@@ -243,51 +293,62 @@ def build_collector_factory(config_path: Path, tray) -> CollectorFactory:
     probe = Win32Probe()
     ocr_warned = False
 
-    def factory(settings: Settings, store: Store, paused: bool) -> Collector:
+    def build_ocr(settings: Settings):
         nonlocal ocr_warned
+        if not settings.ocr.enabled:
+            ocr_warned = False
+            return None
+        if _ocr_available(tray, notify=not ocr_warned):
+            ocr_warned = False
+            lang = settings.ocr.language
+            return lambda: WindowsOcr(lang)
+        ocr_warned = True
+        return None
+
+    def build_meetings(settings: Settings):
+        from memorylog.audio.meeting import MeetingDetector
+
+        return MeetingDetector(settings.audio)
+
+    def build_audio(settings: Settings, collector: Collector):
+        if not settings.audio.enabled:
+            tray.set_audio_status(None)
+            return None
+        from memorylog.audio.service import AudioService
+
+        return AudioService(
+            settings,
+            collector.store,
+            config_path,
+            allowed=collector.audio_allowed,
+            notify=tray.notify,
+            on_status=tray.set_audio_status,
+        )
+
+    def factory(settings: Settings, store: Store, paused: bool) -> Collector:
         audio = settings.audio
         # Meetings are always detected (1-2 ms every 2 s) so they show in the timeline;
         # they gate the microphone only with mic_mode = "meetings".
-        from memorylog.audio.meeting import MeetingDetector
-
-        meetings = MeetingDetector(audio)
+        meetings = build_meetings(settings)
         mic_gated = audio.enabled and audio.capture_mic and audio.mic_mode == "meetings"
-        ocr_factory = None
-        if settings.ocr.enabled:
-            if _ocr_available(tray, notify=not ocr_warned):
-                ocr_warned = False
-                ocr_factory = lambda: WindowsOcr(settings.ocr.language)  # noqa: E731
-            else:
-                ocr_warned = True
-        else:
-            ocr_warned = False
         collector = Collector(
             settings,
             store,
             probe,
             MssGrabber,
-            ocr_factory=ocr_factory,
+            ocr_factory=build_ocr(settings),
             paused=paused,
             meetings=meetings,
             mic_gated=mic_gated,
         )
+        collector._build_ocr = build_ocr
+        collector._build_meetings = build_meetings
+        collector._build_audio = build_audio
         collector.on_pause_changed = tray.refresh
         if hasattr(tray, "set_meeting_active"):
             collector.on_meeting_changed = tray.set_meeting_active
         collector.on_notify = tray.notify
-        if settings.audio.enabled:
-            from memorylog.audio.service import AudioService
-
-            collector.audio = AudioService(
-                settings,
-                store,
-                config_path,
-                allowed=collector.audio_allowed,
-                notify=tray.notify,
-                on_status=tray.set_audio_status,
-            )
-        else:
-            tray.set_audio_status(None)
+        collector.audio = build_audio(settings, collector)
         return collector
 
     return factory

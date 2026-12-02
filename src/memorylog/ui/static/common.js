@@ -80,6 +80,43 @@ function prettyApp(name) {
   return (name || "?").replace(/\.exe$/i, "");
 }
 
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+async function copyText(text, btn, okLabel = "¡Copiado!") {
+  const prev = btn ? btn.textContent : "";
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = el("textarea", { class: "sr-copy" });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    if (btn) {
+      btn.textContent = okLabel;
+      setTimeout(() => { btn.textContent = prev; }, 1600);
+    }
+    return true;
+  } catch (e) {
+    if (btn) {
+      btn.textContent = "Error al copiar";
+      setTimeout(() => { btn.textContent = prev; }, 1600);
+    }
+    return false;
+  }
+}
+
 /** Render FTS snippets "…[term]…" with <mark>, without innerHTML. */
 function highlighted(snippet) {
   const frag = document.createDocumentFragment();

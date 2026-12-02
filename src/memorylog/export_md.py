@@ -15,6 +15,7 @@ from memorylog.timeline import (
     block_label,
     build_blocks,
     clip,
+    meeting_app_label,
     merge_audio,
     render_audio_total,
     render_header,
@@ -60,15 +61,19 @@ def render_day(reader: Reader, day: date, cfg: TimelineConfig) -> str:
     tl_items: list[tuple[int, int, str]] = []
     for m in meetings:
         suffix = " *(en curso)*" if not m.closed else ""
+        label = md_escape(meeting_app_label(m), table=False)
+        title_part = f" — {md_escape(m.title, table=False)}" if getattr(m, "title", None) else ""
         tl_items.append(
             (
                 m.start_ts,
                 -1,
                 f"- **{hm(m.start_ts)}–{hm(m.end_ts)}** ({fmt_duration(m.duration_ms)})"
-                f" 📞 reunión ({md_escape(m.app, table=False)}){suffix}",
+                f" 📞 reunión ({label}){title_part}{suffix}",
             )
         )
-    for b in build_blocks(sessions, cfg.min_block_s * 1000):
+    for b in build_blocks(
+        sessions, cfg.min_block_s * 1000, fold_micro_switches=cfg.fold_micro_switches
+    ):
         label = md_escape(block_label(b, cfg), table=False)
         suffix = " *(en curso)*" if b.open else ""
         tl_items.append(
@@ -92,10 +97,19 @@ def _meetings_section(meetings) -> list[str]:
     lines = ["## Reuniones", "", f"{count} {word} · total {fmt_duration(total)}", ""]
     for m in meetings:
         suffix = " *(en curso)*" if not m.closed else ""
+        label = md_escape(meeting_app_label(m), table=False)
+        title = getattr(m, "title", None)
+        title_part = f" — {md_escape(title, table=False)}" if title else ""
         lines.append(
             f"- **{hm(m.start_ts)}–{hm(m.end_ts)}** ({fmt_duration(m.duration_ms)})"
-            f" 📞 {md_escape(m.app, table=False)}{suffix}"
+            f" 📞 {label}{title_part}{suffix}"
         )
+        notes = getattr(m, "notes", None)
+        if notes:
+            lines.append("")
+            for note_line in notes.splitlines():
+                lines.append(f"  > {md_escape(note_line, table=False)}")
+            lines.append("")
     return lines
 
 

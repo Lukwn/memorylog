@@ -43,6 +43,38 @@ class WindowsOcr:
     def recognize(self, image_bytes: bytes) -> str:
         return self._loop.run_until_complete(self._recognize(image_bytes))
 
+    def recognize_bgra(self, width: int, height: int, bgra: bytes) -> str:
+        """Recognize text directly from raw 32-bit BGRA pixels (no BMP/BitmapDecoder)."""
+        return self._loop.run_until_complete(self._recognize_bgra(width, height, bgra))
+
+    async def _recognize_bgra(self, width: int, height: int, bgra: bytes) -> str:
+        from winrt.windows.graphics.imaging import (
+            BitmapAlphaMode,
+            BitmapPixelFormat,
+            SoftwareBitmap,
+        )
+        from winrt.windows.storage.streams import DataWriter
+
+        writer = DataWriter()
+        bitmap = None
+        try:
+            writer.write_bytes(bgra)
+            buf = writer.detach_buffer()
+            bitmap = SoftwareBitmap.create_copy_with_alpha_from_buffer(
+                buf, BitmapPixelFormat.BGRA8, width, height, BitmapAlphaMode.IGNORE
+            )
+            result = await self._engine.recognize_async(bitmap)
+            return "\n".join(line.text for line in result.lines)
+        finally:
+            for obj in (bitmap, writer):
+                if obj is not None:
+                    close_fn = getattr(obj, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
     async def _recognize(self, image_bytes: bytes) -> str:
         from winrt.windows.graphics.imaging import BitmapDecoder
         from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream

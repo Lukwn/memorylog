@@ -26,19 +26,41 @@
   <div class="detail-head">
     <h2 id="detail-time"></h2>
     <span id="detail-window" class="muted"></span>
-    <button id="detail-close" type="button" class="link">Cerrar</button>
+    <div class="detail-head-actions">
+      <button id="detail-copy-md" type="button" class="btn-subtle">Copiar Markdown</button>
+      <button id="detail-close" type="button" class="link">Cerrar</button>
+    </div>
   </div>
   <div id="detail-actions" class="detail-actions" hidden></div>
   <div class="detail-body">
     <figure id="detail-shot"></figure>
     <div class="detail-text">
-      <h3>Texto en pantalla</h3>
+      <div class="section-head">
+        <h3>Texto en pantalla</h3>
+        <button id="detail-copy-ocr" type="button" class="btn-subtle">Copiar OCR</button>
+      </div>
       <pre id="detail-ocr" class="ocr"></pre>
-      <h3>Audio (±1 min)</h3>
+      <div class="section-head">
+        <h3>Audio (±1 min)</h3>
+        <button id="detail-copy-audio" type="button" class="btn-subtle">Copiar audio</button>
+      </div>
       <div id="detail-audio"></div>
     </div>
   </div>
 </section>
+
+<div id="lightbox" class="lightbox" role="dialog" aria-modal="true" hidden>
+  <div class="lightbox-inner">
+    <div class="lightbox-bar">
+      <button id="lb-prev" type="button" title="Captura anterior (←)">◀ Anterior</button>
+      <span id="lb-caption" class="muted"></span>
+      <div id="lb-monitors" class="lightbox-monitors"></div>
+      <button id="lb-next" type="button" title="Captura siguiente (→)">Siguiente ▶</button>
+      <button id="lb-close" type="button" class="link">Cerrar (Esc)</button>
+    </div>
+    <img id="lb-img" alt="">
+  </div>
+</div>
 
 <div class="tabs list-tabs" role="tablist">
   <button type="button" data-list="blocks" class="tab">Bloques de trabajo</button>

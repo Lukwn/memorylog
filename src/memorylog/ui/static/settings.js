@@ -10,7 +10,12 @@ function inputFor(section, f) {
   if (f.type === "bool") {
     input = el("input", { type: "checkbox", id, checked: f.value ? true : null });
   } else if (f.type === "choice") {
-    input = el("select", { id }, f.choices.map((c) => el("option", { value: c, selected: c === f.value ? true : null, text: c })));
+    const labels = f.choice_labels || {};
+    input = el("select", { id }, (f.choices || []).map((c) => el("option", {
+      value: c,
+      selected: c === f.value ? true : null,
+      text: labels[c] || c,
+    })));
   } else if (f.type === "list") {
     input = el("textarea", { id, spellcheck: "false" });
     input.value = (f.value || []).join("\n");
@@ -24,8 +29,9 @@ function inputFor(section, f) {
   input.dataset.section = section;
   input.dataset.key = f.key;
   input.dataset.type = f.type;
+  const desc = f.description ? el("div", { class: "field-desc muted", text: f.description }) : null;
   return el("div", { class: `field${f.type === "list" ? " wide" : ""}`, id: `wrap-${section}-${f.key}` },
-    el("label", { for: id, text: f.label }), input);
+    el("label", { for: id, text: f.label }), input, desc);
 }
 
 function valueOf(input) {
@@ -63,7 +69,14 @@ async function loadSettings() {
   formEl.replaceChildren();
   original = {};
   for (const s of body.sections) {
-    formEl.append(el("fieldset", {}, el("legend", { text: s.title }), s.fields.map((f) => inputFor(s.name, f))));
+    const basic = s.fields.filter((f) => !f.advanced).map((f) => inputFor(s.name, f));
+    const advFields = s.fields.filter((f) => f.advanced);
+    const advBlock = advFields.length
+      ? el("details", { class: "advanced" },
+          el("summary", { text: `Opciones avanzadas (${advFields.length})` }),
+          advFields.map((f) => inputFor(s.name, f)))
+      : null;
+    formEl.append(el("fieldset", {}, el("legend", { text: s.title }), basic, advBlock));
   }
   for (const input of formEl.querySelectorAll("[data-key]")) {
     original[`${input.dataset.section}.${input.dataset.key}`] = JSON.stringify(valueOf(input));
@@ -100,6 +113,8 @@ async function save() {
       if (wrap) {
         wrap.classList.add("error");
         wrap.append(el("div", { class: "err", text: e.message }));
+        const adv = wrap.closest("details.advanced");
+        if (adv) adv.open = true;
       } else {
         result.textContent += ` (${e.field}: ${e.message})`;
       }

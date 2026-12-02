@@ -29,6 +29,17 @@ def purge_screenshots(store, data_root: Path, days: int, now: int) -> int:
     return removed
 
 
+def purge_ocr_text(store, days: int, now: int) -> int:
+    """Prune OCR text older than `days` (0 = keep forever). Returns rows pruned."""
+    if days <= 0:
+        return 0
+    prune = getattr(store, "prune_ocr_text", None)
+    if not callable(prune):
+        return 0
+    cutoff = now - days * 86_400_000
+    return int(prune(cutoff))
+
+
 def purge_day_dirs(root: Path, days: int, now: int, suffixes: tuple[str, ...]) -> int:
     """Delete files in YYYY-MM-DD folders under `root` that are older than `days`."""
     cutoff = now - days * 86_400_000

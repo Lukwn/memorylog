@@ -47,6 +47,8 @@ LABELS: dict[str, str] = {
     "screenshots.max_width": "Ancho máximo (px)",
     "screenshots.jpeg_quality": "Calidad JPEG (10-95)",
     "screenshots.phash_threshold": "Umbral de cambio para guardar (0-64)",
+    "screenshots.on_window_change": "Capturar también al cambiar, mover o redimensionar la ventana",
+    "screenshots.min_gap_s": "Separación mínima entre capturas (s)",
     "exclusions.processes": "Procesos excluidos (uno por línea)",
     "exclusions.title_patterns": "Títulos excluidos: expresiones regulares (una por línea)",
     "exclusions.screen_processes": (
@@ -56,6 +58,7 @@ LABELS: dict[str, str] = {
         "Sin capturas: títulos, expresiones regulares (una por línea)"
     ),
     "retention.screenshot_days": "Días que se conservan las capturas",
+    "retention.ocr_text_days": "Días que se conserva el texto OCR (0 = siempre)",
     "audio.enabled": "Audio activado",
     "audio.capture_system": "Capturar el audio del sistema",
     "audio.capture_mic": "Capturar el micrófono",
@@ -63,6 +66,9 @@ LABELS: dict[str, str] = {
     "audio.device": "Dispositivo",
     "audio.compute_type": "Tipo de cálculo",
     "audio.cpu_threads": "Hilos de CPU",
+    "audio.battery_mode": "Comportamiento con batería",
+    "audio.battery_cpu_threads": "Hilos de CPU en batería",
+    "audio.cpu_affinity": "Afinidad de núcleos de CPU",
     "audio.beam_size": "Beam size (1 rápido, 5 preciso)",
     "audio.language": "Idioma (auto, es, en...)",
     "audio.languages": "Idiomas posibles con «auto» (uno por línea)",
@@ -70,13 +76,12 @@ LABELS: dict[str, str] = {
     "audio.min_confidence": "Confianza mínima de transcripción (0-1)",
     "audio.vocabulary": "Vocabulario propio: siglas, productos, nombres (uno por línea)",
     "audio.echo_window_s": "Eco micrófono/sistema: ventana de comparación (s)",
+    "audio.echo_prefilter": "Pre-filtro rápido de eco (micrófono/sistema)",
     "audio.mic_mode": "Micrófono: solo en reuniones o siempre",
     "audio.meeting_apps": "Apps de reuniones (parte del nombre, una por línea)",
     "audio.meeting_browsers": "Navegadores (para reuniones web)",
     "audio.meeting_title_patterns": "Títulos de reunión web: expresiones regulares (una por línea)",
     "audio.meeting_grace_s": "Mantener el micrófono tras la reunión (s)",
-    "screenshots.on_window_change": "Capturar también al cambiar, mover o redimensionar la ventana",
-    "screenshots.min_gap_s": "Separación mínima entre capturas (s)",
     "audio.keep_raw_audio": "Conservar el audio tras transcribirlo",
     "audio.raw_audio_days": "Días que se conserva el audio",
     "audio.silence_rms": "Nivel de silencio",
@@ -84,10 +89,12 @@ LABELS: dict[str, str] = {
     "audio.max_chunk_s": "Duración máxima de cada trozo (s)",
     "audio.silence_gap_s": "Silencio que cierra un trozo (s)",
     "audio.worker_idle_exit_s": "Liberar el modelo tras (s sin trabajo)",
+    "audio.max_spool_mb": "Límite máximo de la cola de audio (MB)",
+    "audio.worker_stall_s": "Tiempo máximo sin avance del transcriptor (s)",
     "audio.attribute_process": "Detectar la aplicación que suena",
     "audio.excerpt_chars": "Longitud de los extractos en get_pending",
     "ocr.enabled": "OCR activado",
-    "ocr.language": "Idioma (auto o p. ej. es-ES)",
+    "ocr.language": "Idioma del OCR",
     "ocr.similarity": "Parecido para considerar repetido (0-1)",
     "ocr.max_chars": "Máximo de caracteres por captura",
     "export.enabled": "Exportar Markdown diario",
@@ -97,9 +104,222 @@ LABELS: dict[str, str] = {
     "timeline.max_titles": "Títulos por bloque",
     "timeline.title_max_len": "Longitud máxima de título",
     "timeline.max_output_chars": "Tope de salida (caracteres)",
+    "timeline.fold_micro_switches": "Agrupar cambios breves entre ventanas",
     "hotkey.pause": "Pausar/reanudar",
     "ui.idle_exit_min": "Cerrar la interfaz tras (min sin uso)",
 }
+
+DESCRIPTIONS: dict[str, str] = {
+    "collector.sample_interval_s": "Frecuencia con la que se consulta la ventana activa.",
+    "collector.idle_threshold_s": (
+        "Segundos sin teclado ni ratón para marcar el tramo como inactivo."
+    ),
+    "collector.heartbeat_s": "Cada cuántos segundos se actualiza en SQLite la sesión en curso.",
+    "screenshots.enabled": "Guarda capturas periódicas en local para el OCR y la vista de día.",
+    "screenshots.interval_s": "Intervalo máximo entre capturas cuando la pantalla cambia.",
+    "screenshots.monitors": "Capturar solo el monitor de la ventana activa o todos los monitores.",
+    "screenshots.max_width": "Redimensiona las capturas a este ancho máximo para ahorrar espacio.",
+    "screenshots.jpeg_quality": "Equilibrio entre nitidez del texto y tamaño de las imágenes JPEG.",
+    "screenshots.phash_threshold": (
+        "Distancia perceptual (0-64) mínima respecto a la captura previa."
+    ),
+    "screenshots.on_window_change": "Toma una captura adicional tras cambiar o mover de ventana.",
+    "screenshots.min_gap_s": "Pausa mínima entre dos capturas consecutivas.",
+    "exclusions.processes": "No guarda título, imagen, OCR ni audio; solo un hueco «excluida».",
+    "exclusions.title_patterns": "Regex de Python sobre el título (ej. banca, incógnito).",
+    "exclusions.screen_processes": "Registra tiempo de la app, pero sin título, capturas ni OCR.",
+    "exclusions.screen_title_patterns": "Regex sobre el título para omitir capturas y OCR.",
+    "retention.screenshot_days": "Purga las imágenes antiguas; las sesiones y textos se conservan.",
+    "retention.ocr_text_days": "Borra texto OCR más antiguo que N días (0 = conservar siempre).",
+    "audio.enabled": "Activa la captura y transcripción local con faster-whisper.",
+    "audio.capture_system": "Graba el sonido reproducido por el equipo (WASAPI loopback).",
+    "audio.capture_mic": "Graba el micrófono local (útil para tu voz en reuniones).",
+    "audio.model": "Modelo CTranslate2 descargado en local con `memorylog audio download-model`.",
+    "audio.device": "CPU (recomendado sin GPU NVIDIA) o CUDA.",
+    "audio.compute_type": "int8 es el más rápido en CPU; en GPUs antiguas usa float32.",
+    "audio.cpu_threads": "Número de hilos al transcribir con el equipo enchufado.",
+    "audio.battery_mode": "Cómo actuar cuando el portátil funciona con batería.",
+    "audio.battery_cpu_threads": "Hilos reducidos cuando el modo en batería es «throttle».",
+    "audio.cpu_affinity": "Fija el transcriptor a núcleos E, P o deja decidir a Windows.",
+    "audio.beam_size": "1 es más rápido; 5 ofrece mayor precisión en términos técnicos.",
+    "audio.language": "«auto» detecta entre los idiomas permitidos, o fija un código (es, en…).",
+    "audio.languages": (
+        "Con «auto», el primer idioma es el preferido y el resto requieren alta probabilidad."
+    ),
+    "audio.language_min_prob": "Seguridad mínima para aceptar un idioma distinto al preferido.",
+    "audio.min_confidence": (
+        "Descarta segmentos transcritos con confianza por debajo de este valor."
+    ),
+    "audio.vocabulary": "Siglas, nombres propios o productos para guiar al transcriptor.",
+    "audio.echo_window_s": "Ventana (±s) para descartar eco del sistema captado por el micrófono.",
+    "audio.echo_prefilter": (
+        "Descarta trozos de micrófono que coinciden con eco antes de transcribir."
+    ),
+    "audio.mic_mode": "«meetings» abre el micrófono solo durante llamadas detectadas.",
+    "audio.meeting_apps": "Fragmentos del nombre de apps de videoconferencia que activan reunión.",
+    "audio.meeting_browsers": "Navegadores cuyos títulos se comprueban al usar el micrófono.",
+    "audio.meeting_title_patterns": (
+        "Regex sobre pestañas del navegador para detectar reuniones web."
+    ),
+    "audio.meeting_grace_s": "Segundos extra con el micrófono abierto al colgar la reunión.",
+    "audio.keep_raw_audio": "Archiva los WAV originales tras transcribir en lugar de borrarlos.",
+    "audio.raw_audio_days": (
+        "Días que se conservan los WAV archivados si keep_raw_audio está activo."
+    ),
+    "audio.silence_rms": "Nivel RMS por debajo del cual se considera silencio.",
+    "audio.mic_noise_factor": (
+        "Múltiplo sobre el ruido de fondo para considerar voz en el micrófono."
+    ),
+    "audio.max_chunk_s": "Duración máxima de cada fragmento enviado al transcriptor.",
+    "audio.silence_gap_s": "Silencio seguido necesario para cerrar un fragmento de audio.",
+    "audio.worker_idle_exit_s": (
+        "Libera la RAM del modelo tras estos segundos sin trozos pendientes."
+    ),
+    "audio.max_spool_mb": (
+        "Límite de disco para la cola pendiente; evita llenar el disco si se acumula."
+    ),
+    "audio.worker_stall_s": "Reinicia el worker si un trozo tarda más que este límite sin avanzar.",
+    "audio.attribute_process": "Identifica qué aplicación emitía el sonido mediante WASAPI/pycaw.",
+    "audio.excerpt_chars": "Longitud máxima de cada extracto de audio en resúmenes MCP.",
+    "ocr.enabled": "Extrae texto de las capturas usando el OCR local integrado en Windows.",
+    "ocr.language": "«auto» usa el idioma del perfil o elige un paquete de Windows instalado.",
+    "ocr.similarity": "Similitud (0-1) a partir de la cual se omite guardar texto repetido.",
+    "ocr.max_chars": "Límite de caracteres OCR guardados por cada captura.",
+    "export.enabled": "Genera y actualiza un archivo Markdown diario en la carpeta configurada.",
+    "export.dir": "Ruta personalizada para los Markdown diarios (vacío = carpeta de datos).",
+    "export.interval_min": "Frecuencia de regeneración automática del Markdown de hoy.",
+    "timeline.min_block_s": "Los bloques más breves se agrupan en la línea de tiempo.",
+    "timeline.max_titles": "Máximo de títulos distintos mostrados por cada bloque de app.",
+    "timeline.title_max_len": "Recorte máximo por título de ventana en resúmenes.",
+    "timeline.max_output_chars": "Tamaño máximo por página en las respuestas MCP.",
+    "timeline.fold_micro_switches": (
+        "Pliega saltos fugaces entre ventanas para una línea de tiempo más limpia."
+    ),
+    "hotkey.pause": "Combinación global de Windows (ej. ctrl+alt+shift+p).",
+    "ui.idle_exit_min": "Cierra automáticamente el servidor web local tras estos minutos sin uso.",
+}
+
+ADVANCED_FIELDS: set[str] = {
+    "collector.sample_interval_s",
+    "collector.heartbeat_s",
+    "screenshots.max_width",
+    "screenshots.jpeg_quality",
+    "screenshots.phash_threshold",
+    "screenshots.min_gap_s",
+    "audio.device",
+    "audio.compute_type",
+    "audio.battery_cpu_threads",
+    "audio.cpu_affinity",
+    "audio.beam_size",
+    "audio.language_min_prob",
+    "audio.min_confidence",
+    "audio.echo_window_s",
+    "audio.echo_prefilter",
+    "audio.meeting_browsers",
+    "audio.meeting_title_patterns",
+    "audio.meeting_grace_s",
+    "audio.raw_audio_days",
+    "audio.silence_rms",
+    "audio.mic_noise_factor",
+    "audio.max_chunk_s",
+    "audio.silence_gap_s",
+    "audio.worker_idle_exit_s",
+    "audio.max_spool_mb",
+    "audio.worker_stall_s",
+    "audio.attribute_process",
+    "audio.excerpt_chars",
+    "ocr.similarity",
+    "ocr.max_chars",
+    "export.interval_min",
+    "timeline.min_block_s",
+    "timeline.max_titles",
+    "timeline.title_max_len",
+    "timeline.max_output_chars",
+}
+
+CHOICE_LABELS: dict[str, dict[str, str]] = {
+    "screenshots.monitors": {
+        "active": "Solo monitor activo (active)",
+        "all": "Todos los monitores (all)",
+    },
+    "audio.mic_mode": {
+        "meetings": "Solo en reuniones (meetings)",
+        "always": "Siempre activo (always)",
+    },
+    "audio.battery_mode": {
+        "full": "Sin cambios (full)",
+        "throttle": "Reducir hilos (throttle)",
+        "pause": "Pausar transcripción (pause)",
+    },
+    "audio.cpu_affinity": {
+        "auto": "Automática / Windows (auto)",
+        "efficiency": "Núcleos eficientes E-cores (efficiency)",
+        "performance": "Núcleos de rendimiento P-cores (performance)",
+    },
+}
+
+_KNOWN_WHISPER_MODELS = ("tiny", "base", "small", "medium", "large-v3-turbo", "large-v3")
+_COMPUTE_TYPES = ("int8", "float16", "float32", "auto")
+
+
+def _discover_whisper_models(
+    models_root: Path, current_model: str
+) -> tuple[list[str], dict[str, str]]:
+    """Return available Whisper model choices, tagging locally downloaded ones."""
+    downloaded: set[str] = set()
+    try:
+        from memorylog.audio import models as audio_models
+
+        if models_root.is_dir():
+            for child in sorted(models_root.iterdir()):
+                if child.is_dir() and all(
+                    (child / f).is_file() for f in audio_models.REQUIRED_FILES
+                ):
+                    downloaded.add(child.name)
+        for name in _KNOWN_WHISPER_MODELS:
+            if audio_models.is_present(models_root, name):
+                downloaded.add(name)
+    except Exception:
+        pass
+    ordered: list[str] = []
+    for name in (*sorted(downloaded), *_KNOWN_WHISPER_MODELS, current_model):
+        if name and name not in ordered:
+            ordered.append(name)
+    labels = {name: f"{name} (descargado)" if name in downloaded else name for name in ordered}
+    return ordered, labels
+
+
+def _discover_ocr_languages(current_lang: str) -> tuple[list[str], dict[str, str]]:
+    """Return 'auto' plus installed Windows OCR language tags."""
+    installed: list[str] = []
+    try:
+        from memorylog.ocr.engine import available_languages
+
+        installed = [lang for lang in available_languages() if lang]
+    except Exception:
+        installed = []
+    ordered: list[str] = ["auto"]
+    for lang in (*installed, current_lang):
+        if lang and lang not in ordered:
+            ordered.append(lang)
+    labels = {"auto": "auto (idioma del perfil)"}
+    for lang in ordered[1:]:
+        labels[lang] = f"{lang} (instalado)" if lang in installed else lang
+    return ordered, labels
+
+
+def local_choices(settings: Settings) -> dict[str, tuple[list[str], dict[str, str]]]:
+    """Build dynamic dropdown choices from local models and installed Windows OCR packs."""
+    models, model_labels = _discover_whisper_models(settings.paths.models, settings.audio.model)
+    ocr_langs, ocr_labels = _discover_ocr_languages(settings.ocr.language)
+    compute = list(_COMPUTE_TYPES)
+    if settings.audio.compute_type and settings.audio.compute_type not in compute:
+        compute.append(settings.audio.compute_type)
+    return {
+        "audio.model": (models, model_labels),
+        "audio.compute_type": (compute, {c: c for c in compute}),
+        "ocr.language": (ocr_langs, ocr_labels),
+    }
 
 
 def _is_optional(annotation: Any) -> bool:
@@ -121,26 +341,44 @@ def _field_type(annotation: Any) -> tuple[str, list[str] | None]:
     ), None
 
 
-def describe(settings: Settings, overrides: dict[str, dict[str, Any]] | None = None) -> list[dict]:
+def describe(
+    settings: Settings,
+    overrides: dict[str, dict[str, Any]] | None = None,
+    *,
+    dynamic_choices: dict[str, tuple[list[str], dict[str, str]]] | None = None,
+) -> list[dict]:
+    dyn = dynamic_choices if dynamic_choices is not None else local_choices(settings)
     sections = []
     for name, title in SECTIONS.items():
         model: BaseModel = getattr(settings, name)
         raw_section = overrides.get(name, {}) if isinstance(overrides, dict) else {}
         fields = []
         for key, info in type(model).model_fields.items():
+            full_key = f"{name}.{key}"
             kind, choices = _field_type(info.annotation)
+            choice_labels: dict[str, str] | None = CHOICE_LABELS.get(full_key)
             if isinstance(raw_section, dict) and key in raw_section:
                 value = raw_section[key]
             else:
                 value = getattr(model, key)
             if isinstance(value, Path):
                 value = str(value)
+            if full_key in dyn:
+                dyn_vals, dyn_labels = dyn[full_key]
+                choices = list(dyn_vals)
+                if isinstance(value, str) and value and value not in choices:
+                    choices.append(value)
+                choice_labels = dict(dyn_labels)
+                kind = "choice"
             fields.append(
                 {
                     "key": key,
-                    "label": LABELS.get(f"{name}.{key}", key),
+                    "label": LABELS.get(full_key, key),
+                    "description": DESCRIPTIONS.get(full_key, ""),
+                    "advanced": full_key in ADVANCED_FIELDS,
                     "type": kind,
                     "choices": choices,
+                    "choice_labels": choice_labels,
                     "value": value,
                 }
             )

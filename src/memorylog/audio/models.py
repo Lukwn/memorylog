@@ -72,13 +72,31 @@ def download(models_root: Path, model: str) -> Path:
     return dest
 
 
+def effective_cpu_threads(cfg: AudioConfig) -> int:
+    """Thread count for Whisper, honoring MEMORYLOG_CPU_THREADS when set by the daemon."""
+    raw = os.environ.get("MEMORYLOG_CPU_THREADS")
+    if raw:
+        try:
+            n = int(raw.strip())
+            if 1 <= n <= 64:
+                return n
+        except ValueError:
+            pass
+    return cfg.cpu_threads
+
+
 def load(models_root: Path, cfg: AudioConfig):
     force_offline()
+    from memorylog.audio.power import apply_cpu_affinity
+
+    affinity = os.environ.get("MEMORYLOG_CPU_AFFINITY") or getattr(cfg, "cpu_affinity", "auto")
+    apply_cpu_affinity(affinity)
+
     from faster_whisper import WhisperModel
 
     return WhisperModel(
         str(model_dir(models_root, cfg.model)),
         device=cfg.device,
         compute_type=cfg.compute_type,
-        cpu_threads=cfg.cpu_threads,
+        cpu_threads=effective_cpu_threads(cfg),
     )

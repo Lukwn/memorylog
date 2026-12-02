@@ -3,6 +3,7 @@ from datetime import date
 from conftest import MIN, T0
 
 from memorylog.config import TimelineConfig
+from memorylog.db.queries import update_meeting_meta
 from memorylog.export_md import export_day, md_escape
 from memorylog.models import Activity
 
@@ -66,9 +67,12 @@ def test_export_includes_meetings_and_keeps_pipes_outside_tables(store, tmp_path
 
 
 def test_export_day_with_only_meetings(store, tmp_path):
-    m = store.open_meeting(T0, "Teams")
+    m = store.open_meeting(T0, "chrome", service="Google Meet")
     store.touch_meeting(m, T0 + 15 * MIN, closed=True)
+    update_meeting_meta(store.db_path, m, "Revisión semanal", "Punto 1\nPunto 2")
     dest = export_day(store.db_path, tmp_path / "md", date(2026, 9, 30), TimelineConfig())
     text = dest.read_text(encoding="utf-8")
     assert "## Reuniones" in text
+    assert "📞 Google Meet · chrome — Revisión semanal" in text
+    assert "  > Punto 1" in text and "  > Punto 2" in text
     assert "Sin actividad registrada." not in text

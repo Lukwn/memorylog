@@ -64,6 +64,7 @@ class ExclusionConfig(_Section):
 
 class RetentionConfig(_Section):
     screenshot_days: int = Field(7, ge=1)
+    ocr_text_days: int = Field(0, ge=0, le=3650)
 
 
 class HotkeyConfig(_Section):
@@ -89,6 +90,7 @@ class TimelineConfig(_Section):
     max_titles: int = Field(3, ge=0)
     title_max_len: int = Field(60, ge=10)
     max_output_chars: int = Field(8000, ge=500)
+    fold_micro_switches: bool = True
 
 
 class AudioConfig(_Section):
@@ -99,6 +101,9 @@ class AudioConfig(_Section):
     device: Literal["cpu", "cuda"] = "cpu"
     compute_type: str = "int8"
     cpu_threads: int = Field(2, ge=1, le=64)
+    battery_mode: Literal["full", "throttle", "pause"] = "throttle"
+    battery_cpu_threads: int = Field(2, ge=1, le=32)
+    cpu_affinity: Literal["auto", "efficiency", "performance"] = "auto"
     beam_size: int = Field(5, ge=1, le=10)
     language: str = "auto"
     languages: list[str] = Field(default_factory=lambda: ["es", "en"])
@@ -108,6 +113,7 @@ class AudioConfig(_Section):
     min_confidence: float = Field(0.35, ge=0, le=1)
     vocabulary: list[str] = Field(default_factory=list)
     echo_window_s: float = Field(3.0, ge=0)
+    echo_prefilter: bool = True
     mic_mode: Literal["meetings", "always"] = "meetings"
     meeting_apps: list[str] = Field(
         default_factory=lambda: ["teams", "zoom", "webex", "skype", "slack"]
@@ -151,6 +157,8 @@ class AudioConfig(_Section):
     max_chunk_s: int = Field(30, ge=5, le=120)
     silence_gap_s: float = Field(1.0, gt=0)
     worker_idle_exit_s: int = Field(300, ge=0)
+    worker_stall_s: int = Field(300, ge=60, le=3600)
+    max_spool_mb: int = Field(500, ge=50, le=10000)
     attribute_process: bool = True
     excerpt_chars: int = Field(300, ge=40)
 
@@ -246,6 +254,7 @@ screen_title_patterns = []
 
 [retention]
 screenshot_days = 7        # las imágenes se borran; sesiones y texto se conservan
+ocr_text_days = 0          # días que se conserva el texto OCR (0 = conservar siempre)
 
 [hotkey]
 pause = "ctrl+alt+shift+p" # pausar/reanudar la captura
@@ -260,6 +269,7 @@ min_block_s = 15           # los bloques más cortos se agrupan como "cambios br
 max_titles = 3
 title_max_len = 60
 max_output_chars = 8000
+fold_micro_switches = true # absorber vistazos breves (A -> B < min_block_s -> A) en el bloque A
 
 [audio]
 enabled = true
@@ -270,6 +280,9 @@ model = "small"            # tiny, base, small, medium, large-v3-turbo... (desc�
 device = "cpu"             # "cpu" o "cuda" (solo GPUs NVIDIA con CUDA)
 compute_type = "int8"      # "int8" en CPU; en GPUs antiguas sin fp16/int8 usar "float32"
 cpu_threads = 2            # 2 para carga ligera; 4-6 en equipos modernos (ideal con large-v3-turbo)
+battery_mode = "throttle"  # con batería: "full", "throttle" (menos hilos) o "pause" (diferir)
+battery_cpu_threads = 2    # hilos al transcribir con batería cuando battery_mode = "throttle"
+cpu_affinity = "auto"      # CPUs híbridas: "auto", "efficiency" (E-cores) o "performance"
 beam_size = 5              # 1 = más rápido, 5 = más preciso
 language = "auto"          # "auto" o un código como "es" o "en"
 languages = ["es", "en"]   # con "auto": idiomas posibles; el primero es el preferido
@@ -277,6 +290,7 @@ language_min_prob = 0.8    # los demás idiomas solo si se detectan con esta seg
 min_confidence = 0.35      # segmentos transcritos con menos confianza se descartan
 vocabulary = []            # términos propios para la transcripción (siglas, nombres...)
 echo_window_s = 3          # micrófono repetido del audio del sistema dentro de ±N s se descarta
+echo_prefilter = true      # descartar eco acústico puro del micrófono antes de transcribir
 mic_mode = "meetings"      # "meetings": micrófono solo en reuniones; "always": siempre
 # Reunión = una de estas apps usa el micrófono, o un navegador lo usa con una ventana
 # cuyo título encaja con meeting_title_patterns (Meet, Zoom, Teams web...).
@@ -289,6 +303,8 @@ mic_noise_factor = 3.0     # micrófono: sonido = nivel por encima de N veces el
 max_chunk_s = 30           # duración máxima de cada trozo que se transcribe
 silence_gap_s = 1.0        # silencio que cierra un trozo
 worker_idle_exit_s = 300   # el transcriptor libera memoria tras este tiempo sin trabajo
+worker_stall_s = 300       # reiniciar el transcriptor si no progresa durante estos segundos
+max_spool_mb = 500         # límite de disco para trozos pendientes en audio_spool (MB)
 attribute_process = true   # detectar qué aplicación emitía el sonido
 excerpt_chars = 300        # longitud de los extractos en get_pending
 

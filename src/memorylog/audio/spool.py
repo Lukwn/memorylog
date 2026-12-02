@@ -9,7 +9,9 @@ For each chunk `<key>`:
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 import wave
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -17,6 +19,8 @@ from pathlib import Path
 import numpy as np
 
 from memorylog.audio.resample import TARGET_RATE
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -112,6 +116,60 @@ class Spool:
             names.append(f"{key}.wav")
         for name in names:
             (self.root / name).unlink(missing_ok=True)
+
+    def cleanup_tmp(self, *, min_age_s: float = 0.0) -> int:
+        """Remove orphan `.tmp` files left behind by interrupted writes."""
+        removed = 0
+        now = time.time() if min_age_s > 0 else 0.0
+        for p in self.root.glob("*.tmp"):
+            try:
+                if not p.is_file():
+                    continue
+                if min_age_s > 0 and now - p.stat().st_mtime < min_age_s:
+                    continue
+                p.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        if removed:
+            log.info("audio spool cleaned %d orphan tmp files", removed)
+        return removed
+
+    def total_bytes(self) -> int:
+        """Total bytes currently occupied by all files in the spool directory."""
+        total = 0
+        try:
+            entries = list(self.root.iterdir())
+        except OSError:
+            return 0
+        for p in entries:
+            try:
+                if p.is_file():
+                    total += p.stat().st_size
+            except OSError:
+                continue
+        return total
+
+    def enforce_cap(self, max_mb: int) -> int:
+        """Drop oldest pending chunks until spool usage is at or below `max_mb`."""
+        if max_mb <= 0:
+            return 0
+        limit = int(max_mb * 1024 * 1024)
+        if self.total_bytes() <= limit:
+            return 0
+        dropped = 0
+        for key in self.pending_keys():
+            self.remove(key)
+            dropped += 1
+            if self.total_bytes() <= limit:
+                break
+        if dropped:
+            log.warning(
+                "audio spool exceeded %d MB cap: dropped %d oldest pending chunks",
+                max_mb,
+                dropped,
+            )
+        return dropped
 
     def pending_count(self) -> int:
         return len(self.pending_keys())

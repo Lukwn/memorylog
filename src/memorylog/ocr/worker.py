@@ -29,14 +29,25 @@ class _EngineUnavailable(Exception):
     pass
 
 
-def _file_for_ocr(path: Path) -> bytes:
+def _load_file_for_ocr(path: Path) -> Image.Image:
     with Image.open(path) as img:
-        return encode_for_ocr(upscale_for_ocr(img))
+        img.load()
+        return upscale_for_ocr(img.copy())
+
+
+def _is_noise_line(line: str) -> bool:
+    """True for 1-3 char symbol/punctuation-only OCR artifacts (borders, bullets, icons).
+
+    Conservative: any line containing at least one letter or digit (e.g. 'c', 'OK',
+    'Sí', '42', '5€') is always kept.
+    """
+    return len(line) <= 3 and not any(ch.isalnum() for ch in line)
 
 
 def normalise(text: str, max_chars: int) -> str:
     lines = [" ".join(line.split()) for line in text.splitlines()]
-    return "\n".join(line for line in lines if line)[:max_chars]
+    cleaned = [line for line in lines if line and not _is_noise_line(line)]
+    return "\n".join(cleaned)[:max_chars]
 
 
 def similarity(a: str, b: str) -> float:
@@ -52,10 +63,16 @@ def similarity(a: str, b: str) -> float:
 
 
 def encode_for_ocr(img: Image.Image) -> bytes:
-    """Lossless encoding for the OCR engine (BMP: fast, no compression artefacts)."""
+    """Lossless encoding for engines that accept encoded image bytes (BMP)."""
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "BMP")
     return buf.getvalue()
+
+
+def image_to_bgra(img: Image.Image) -> tuple[int, int, bytes]:
+    """Raw 32-bit BGRA pixel buffer for direct WinRT SoftwareBitmap construction."""
+    rgba = img if img.mode == "RGBA" else img.convert("RGBA")
+    return rgba.width, rgba.height, rgba.tobytes("raw", "BGRA")
 
 
 def upscale_for_ocr(img: Image.Image) -> Image.Image:
@@ -167,7 +184,7 @@ class OcrWorker:
                 self._queued.discard(shot_id)
             if self._store.ocr_state(shot_id) != "pending":
                 continue
-            count(self._recognize(shot_id, monitor, lambda img=image: encode_for_ocr(img)))
+            count(self._recognize(shot_id, monitor, lambda img=image: img))
 
         for shot_id, _ts, monitor, rel_path in self._store.pending_ocr(batch):
             with self._queued_lock:
@@ -178,13 +195,13 @@ class OcrWorker:
                 self._store.set_ocr_result(shot_id, "missing")
                 count("missing")
                 continue
-            count(self._recognize(shot_id, monitor, lambda p=path: _file_for_ocr(p)))
+            count(self._recognize(shot_id, monitor, lambda p=path: _load_file_for_ocr(p)))
 
         if counts:
             log.info("ocr: %s", ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
         return sum(counts.values())
 
-    def _recognize(self, shot_id: int, monitor: int, image_bytes: Callable[[], bytes]) -> str:
+    def _recognize(self, shot_id: int, monitor: int, load_image: Callable[[], Image.Image]) -> str:
         if self._engine is None:
             try:
                 self._engine = self._engine_factory()
@@ -195,7 +212,14 @@ class OcrWorker:
                 self._broken = True
                 raise _EngineUnavailable from exc
         try:
-            text = normalise(self._engine.recognize(image_bytes()), self._cfg.max_chars)
+            img = load_image()
+            recognize_bgra = getattr(self._engine, "recognize_bgra", None)
+            if callable(recognize_bgra):
+                w, h, bgra = image_to_bgra(img)
+                raw = recognize_bgra(w, h, bgra)
+            else:
+                raw = self._engine.recognize(encode_for_ocr(img))
+            text = normalise(raw, self._cfg.max_chars)
         except Exception as exc:
             log.warning("ocr failed for a screenshot: %s", describe_error(exc))
             self._store.set_ocr_result(shot_id, "error")

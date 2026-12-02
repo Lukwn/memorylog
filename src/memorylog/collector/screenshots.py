@@ -97,6 +97,21 @@ class ScreenshotWriter:
         self._on_saved = on_saved
         self._last: dict[int, int] = {m: from_hex(h) for m, h in store.last_phashes().items()}
 
+    def update_config(
+        self,
+        cfg: ScreenshotConfig,
+        *,
+        ocr_pending: bool | None = None,
+        on_saved: Callable[[int, int, Image.Image], None] | None = None,
+        update_ocr: bool = False,
+    ) -> None:
+        """Hot-swap screenshot settings (and optionally OCR callback) without losing pHashes."""
+        self._cfg = cfg
+        if update_ocr:
+            if ocr_pending is not None:
+                self._ocr_pending = ocr_pending
+            self._on_saved = on_saved
+
     def save(self, img: Image.Image, monitor: int, ts: int, session_id: int | None) -> Path | None:
         full = img  # the original resolution goes to OCR; the stored copy is downscaled
         img = resize(img, self._cfg.max_width)

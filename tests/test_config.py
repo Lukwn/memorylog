@@ -35,6 +35,11 @@ def test_values_from_file_and_normalisation(tmp_path):
         '[hotkey]\npause = "hyper+p"\n',
         '[hotkey]\npause = ""\n',
         '[hotkey]\npause = "ctrl+notakey"\n',
+        '[audio]\nbattery_mode = "turbo"\n',
+        '[audio]\ncpu_affinity = "gpu"\n',
+        "[audio]\nmax_spool_mb = 10\n",
+        "[audio]\nworker_stall_s = 10\n",
+        "[retention]\nocr_text_days = -1\n",
     ],
 )
 def test_invalid_config_is_rejected(tmp_path, body):
@@ -48,3 +53,24 @@ def test_valid_custom_hotkey_accepted(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text('[hotkey]\npause = "ctrl+alt+f12"\n', encoding="utf-8")
     assert load_settings(path).hotkey.pause == "ctrl+alt+f12"
+
+
+def test_tier2_config_options(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[audio]\nbattery_mode = "pause"\nbattery_cpu_threads = 1\n'
+        'cpu_affinity = "efficiency"\nmax_spool_mb = 250\nworker_stall_s = 180\n'
+        "echo_prefilter = false\n"
+        "[retention]\nocr_text_days = 90\n"
+        "[timeline]\nfold_micro_switches = false\n",
+        encoding="utf-8",
+    )
+    s = load_settings(path)
+    assert s.audio.battery_mode == "pause"
+    assert s.audio.battery_cpu_threads == 1
+    assert s.audio.cpu_affinity == "efficiency"
+    assert s.audio.max_spool_mb == 250
+    assert s.audio.worker_stall_s == 180
+    assert s.audio.echo_prefilter is False
+    assert s.retention.ocr_text_days == 90
+    assert s.timeline.fold_micro_switches is False

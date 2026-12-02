@@ -23,6 +23,7 @@ from memorylog.timeline import (
     build_blocks,
     clip,
     fit_output,
+    meeting_app_label,
     merge_audio,
     paged_output,
     render_audio_total,
@@ -55,7 +56,8 @@ Use get_timeline for a specific range, get_meetings + get_meeting_transcript for
 get_audio_transcript for full audio, get_screen_text + get_screenshot_ocr(shot_id) for OCR,
 get_stats(start, end, group_by=app|day|hour) for time breakdowns, get_context(ts, minutes)
 for surrounding activity around a search hit or timestamp, get_status for collector/queue
-health, and search(query, kind=all|title|audio|screen) for full-text lookup.
+health, and search(query, kind=all|title|audio|screen, app?, sort=recent|relevance, after?)
+for full-text lookup (supports "quoted phrases" and prefix*).
 Long outputs are paginated: when a result ends with "Hay más", call the tool again as
 indicated (with `after`). Outputs are compact Spanish text: '[actividad excluida]' marks
 private windows, '🪟' window titles, '♪' audio transcripts, '🖼' screen OCR, '📞' meetings.
@@ -290,9 +292,11 @@ class Tools:
         for m in meetings:
             segs = [a for a in audio if a.start_ts < m.end_ts and a.end_ts > m.start_ts]
             open_suffix = " (en curso)" if not m.closed else ""
+            who = meeting_app_label(m)
+            title_part = f" — {m.title}" if getattr(m, "title", None) else ""
             prefix = (
                 f"#{m.id} {to_local(m.start_ts):%Y-%m-%d} {hm(m.start_ts)}–{hm(m.end_ts)}"
-                f" ({fmt_duration(m.duration_ms)}) 📞 {m.app}{open_suffix}"
+                f" ({fmt_duration(m.duration_ms)}) 📞 {who}{title_part}{open_suffix}"
             )
             if segs:
                 speech = sum(a.duration_ms for a in segs)
@@ -331,13 +335,19 @@ class Tools:
         finally:
             reader.close()
         open_suffix = " (en curso)" if not m.closed else ""
+        who = meeting_app_label(m)
+        title_part = f" — {m.title}" if getattr(m, "title", None) else ""
         title_line = (
             f"Reunión #{m.id} · {to_local(m.start_ts):%Y-%m-%d} {hm(m.start_ts)}–{hm(m.end_ts)}"
-            f" ({fmt_duration(m.duration_ms)}) · {m.app}{open_suffix}"
+            f" ({fmt_duration(m.duration_ms)}) · {who}{title_part}{open_suffix}"
         )
+        notes_line = f"Notas: {m.notes}" if getattr(m, "notes", None) else None
         notice = self._spool_notice()
         if not segments:
-            lines = [title_line, "Sin audio transcrito para esta reunión."]
+            lines = [title_line]
+            if notes_line:
+                lines.append(notes_line)
+            lines.append("Sin audio transcrito para esta reunión.")
             if notice:
                 lines.append(notice)
             return "\n".join(lines)
@@ -347,10 +357,12 @@ class Tools:
             s, e = to_local(span.start), to_local(span.end)
             items.append((span.start, f"{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}"))
         speech = sum(seg.duration_ms for seg in segments)
-        head = [
-            title_line,
-            f"{_plural(len(segments), 'segmento')} de audio · {fmt_duration(speech)} de voz",
-        ]
+        head = [title_line]
+        if notes_line:
+            head.append(notes_line)
+        head.append(
+            f"{_plural(len(segments), 'segmento')} de audio · {fmt_duration(speech)} de voz"
+        )
         tail = [notice] if notice else []
 
         def hint(next_ts: int) -> str:
@@ -775,7 +787,11 @@ class Tools:
         if len(shown_rows) < len(all_rows) or len(shown_audio) < len(all_audio):
             more = True
 
-        blocks = build_blocks(shown_rows, self.cfg.min_block_s * 1000)
+        blocks = build_blocks(
+            shown_rows,
+            self.cfg.min_block_s * 1000,
+            fold_micro_switches=self.cfg.fold_micro_switches,
+        )
         spans = merge_audio(shown_audio, AUDIO_MERGE_GAP_MS)
         head = [cursor_note]
         if shown_rows:
@@ -825,17 +841,48 @@ class Tools:
         start: str | None = None,
         end: str | None = None,
         kind: str = "all",
+        app: str | None = None,
+        sort: str = "recent",
+        after: str | None = None,
     ) -> str:
         if kind not in SEARCH_KINDS:
             return f"Tipo no válido: usa uno de {', '.join(SEARCH_KINDS)}."
+        if sort not in ("recent", "relevance"):
+            return "Orden no válido: usa 'recent' o 'relevance'."
         reader = self._reader()
         if reader is None:
             return NO_DATA
         start_ts = parse_time(start) if start else None
         end_ts = parse_time(end, is_end=True) if end else None
+        after_ts: int | None = None
+        offset = 0
+        if after:
+            if sort == "relevance":
+                try:
+                    offset = int(after)
+                    if offset < 0:
+                        raise ValueError
+                except ValueError:
+                    reader.close()
+                    return "Cursor 'after' no válido para sort='relevance' (esperado entero >= 0)."
+            else:
+                try:
+                    after_ts = parse_time(after)
+                except ValueError:
+                    reader.close()
+                    return "Cursor 'after' no válido: usa ISO 8601."
+        page_limit = 200
         try:
             hits = reader.search(
-                _fts_query(query), start_ts, end_ts, limit=200, kinds=SEARCH_KINDS[kind]
+                _fts_query(query),
+                start_ts,
+                end_ts,
+                limit=page_limit + 1,
+                kinds=SEARCH_KINDS[kind],
+                app=app,
+                sort=sort,
+                after=after_ts,
+                offset=offset,
             )
         except sqlite3.OperationalError as exc:
             log.info("search query rejected: %s", describe_error(exc))
@@ -844,13 +891,52 @@ class Tools:
             reader.close()
         if not hits:
             return "Sin resultados."
+        more_from_db = len(hits) > page_limit
+        hits = hits[:page_limit]
         groups = group_hits(hits)
-        lines = [
+        order_label = "por relevancia" if sort == "relevance" else "más recientes primero"
+        head = (
             f"{_plural(len(groups), 'resultado')} ({_plural(len(hits), 'coincidencia')},"
-            " más recientes primero; los repetidos seguidos se agrupan con ×N):"
-        ]
-        lines += [g.render() for g in groups]
-        return fit_output([], lines, [], self.cfg.max_output_chars)
+            f" {order_label}; los repetidos seguidos se agrupan con ×N):"
+        )
+        reserve = 220
+        budget = max(200, self.cfg.max_output_chars - len(head) - reserve)
+        kept_lines: list[str] = []
+        kept_groups: list[HitGroup] = []
+        used = 0
+        truncated = False
+        for g in groups:
+            line = g.render()
+            cost = len(line) + 1
+            if kept_lines and used + cost > budget:
+                truncated = True
+                break
+            kept_lines.append(line)
+            kept_groups.append(g)
+            used += cost
+        tail: list[str] = []
+        if truncated or more_from_db:
+            next_after = (
+                str(offset + sum(g.count for g in kept_groups))
+                if sort == "relevance"
+                else iso(kept_groups[-1].first_ts)
+            )
+            extra_args = [f"query={query!r}"]
+            if start:
+                extra_args.append(f"start={start!r}")
+            if end:
+                extra_args.append(f"end={end!r}")
+            if kind != "all":
+                extra_args.append(f"kind={kind!r}")
+            if app:
+                extra_args.append(f"app={app!r}")
+            if sort != "recent":
+                extra_args.append(f"sort={sort!r}")
+            extra_args.append(f"after={next_after!r}")
+            tail.append(
+                f"Hay más resultados: search({', '.join(extra_args)}) para la página siguiente."
+            )
+        return "\n".join([head] + kept_lines + tail)
 
     def mark_processed(self, up_to: str, cursor: str | None = None) -> str:
         try:
@@ -950,17 +1036,28 @@ def group_hits(hits) -> list[HitGroup]:
     return groups
 
 
-def _fts_query(text: str) -> str:
-    """Quote each term so user input cannot break FTS5 syntax; terms are ANDed.
+_FTS_TOKEN_RE = re.compile(r'"([^"]+)"(\*?)|(\S+)')
 
-    A trailing '*' on a term is kept as a prefix search.
+
+def _fts_query(text: str) -> str:
+    """Parse user search text into a safe FTS5 query (terms ANDed).
+
+    Double-quoted spans become exact phrase matches (`"exact phrase"`).
+    Trailing '*' enables prefix search. Unmatched quotes and FTS5 operators
+    (OR, NOT, NEAR, ...) are quoted safely so user input never breaks syntax.
     """
-    terms = []
-    for raw in text.split():
-        prefix = raw.endswith("*")
-        term = raw.rstrip("*").replace('"', '""')
-        if term:
-            terms.append(f'"{term}"' + ("*" if prefix else ""))
+    terms: list[str] = []
+    for m in _FTS_TOKEN_RE.finditer(text):
+        phrase, p_star, bare = m.groups()
+        if phrase is not None:
+            cleaned = " ".join(phrase.split())
+            if cleaned:
+                terms.append(f'"{cleaned}"' + ("*" if p_star else ""))
+        elif bare is not None:
+            prefix = bare.endswith("*")
+            term = bare.rstrip("*").replace('"', "")
+            if term:
+                terms.append(f'"{term}"' + ("*" if prefix else ""))
     return " ".join(terms) or '""'
 
 
@@ -1064,15 +1161,23 @@ def build_server(settings: Settings, cursor: str = CURSOR):
 
     @server.tool()
     def search(
-        query: str, start: str | None = None, end: str | None = None, kind: str = "all"
+        query: str,
+        start: str | None = None,
+        end: str | None = None,
+        kind: str = "all",
+        app: str | None = None,
+        sort: str = "recent",
+        after: str | None = None,
     ) -> str:
         """Full-text search over window titles, audio transcripts and on-screen text (OCR).
 
-        All terms must match; 'term*' = prefix search. Accents are ignored.
-        kind: 'all' (default), 'title' (🪟 window titles), 'audio' (♪ transcripts) or
-        'screen' (🖼 on-screen text). Consecutive identical hits are grouped (×N).
+        All terms must match; '"exact phrase"' matches a phrase; 'term*' = prefix search.
+        Accents are ignored. kind: 'all' (default), 'title' (🪟), 'audio' (♪) or 'screen' (🖼).
+        app: optional process name filter (case-insensitive, e.g. 'code.exe').
+        sort: 'recent' (default, newest first) or 'relevance' (FTS5 BM25 ranking).
+        after: pagination cursor printed at the end when there are more results.
         """
-        return tools.search(query, start, end, kind)
+        return tools.search(query, start, end, kind, app=app, sort=sort, after=after)
 
     @server.tool()
     def mark_processed(up_to: str, cursor: str | None = None) -> str:

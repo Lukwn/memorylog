@@ -5,6 +5,7 @@ from conftest import MIN, T0
 from memorylog.audio.spool import ChunkMeta, Spool
 from memorylog.cli import _parser
 from memorylog.config import Settings, TimelineConfig
+from memorylog.db.queries import update_meeting_meta
 from memorylog.mcp_server import NO_DATA, Tools, _fts_query, build_server
 from memorylog.models import Activity
 from memorylog.timeutil import iso, now_ms
@@ -108,7 +109,11 @@ def test_search_kind_filter_and_grouping(store):
 
 
 def test_fts_query_quoting():
-    assert _fts_query('foo "bar" baz*') == '"foo" """bar""" "baz"*'
+    # Quoted phrases stay intact for FTS5; operators & unmatched quotes are safely quoted.
+    assert _fts_query('foo "bar baz" qux*') == '"foo" "bar baz" "qux"*'
+    assert _fts_query('"exact phr"*') == '"exact phr"*'
+    assert _fts_query('foo "unclosed') == '"foo" "unclosed"'
+    assert _fts_query("a OR b NOT c") == '"a" "OR" "b" "NOT" "c"'
     assert _fts_query("   ") == '""'
 
 
@@ -307,3 +312,81 @@ def test_cli_parser_new_options():
     assert bench_args.model == "large-v3-turbo" and bench_args.threads == 6
     tl_args = p.parse_args(["timeline", "2026-09-30", "--all", "--after", "2026-09-30T10:00"])
     assert tl_args.all is True and tl_args.after == "2026-09-30T10:00"
+    purge_args = p.parse_args(
+        ["purge", "--from", "2026-09-30", "--process", "chrome.exe", "--apply"]
+    )
+    assert purge_args.from_ts == "2026-09-30" and purge_args.apply is True
+    assert p.parse_args(["db", "stats"]).db_command == "stats"
+    assert p.parse_args(["db", "vacuum"]).db_command == "vacuum"
+    assert p.parse_args(["doctor"]).command == "doctor"
+    assert p.parse_args(["mcp-config"]).command == "mcp-config"
+
+
+def test_search_phrase_app_filter_bm25_and_pagination(store):
+    # Newer single-mention hit in chrome, older high-density hit in code, plus audio.
+    s_old = store.open_session(
+        T0, Activity("active", "code.exe", None, "presupuesto anual presupuesto anual detalle")
+    )
+    store.close_session(s_old, T0 + 5 * MIN)
+    s_split = store.open_session(
+        T0 + 10 * MIN, Activity("active", "chrome.exe", None, "presupuesto del cierre anual")
+    )
+    store.close_session(s_split, T0 + 15 * MIN)
+    s_new = store.open_session(
+        T0 + 20 * MIN, Activity("active", "chrome.exe", None, "presupuesto anual")
+    )
+    store.close_session(s_new, T0 + 25 * MIN)
+    store.add_audio_segments(
+        "k",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [(T0 + 30 * MIN, T0 + 31 * MIN, "presupuesto anual", 0.9)],
+    )
+
+    t = tools_for(store)
+    # Exact quoted phrase excludes "presupuesto del cierre anual".
+    phrase = t.search('"presupuesto anual"')
+    assert "cierre" not in phrase and "3 resultados" in phrase
+
+    # App filter (case-insensitive)
+    only_code = t.search("presupuesto", app="CODE.EXE")
+    assert "code.exe" in only_code and "chrome.exe" not in only_code and "ms-teams" not in only_code
+
+    # BM25 relevance puts the higher-density hit (code.exe) before the newer chrome hit.
+    rel = t.search('"presupuesto anual"', kind="title", sort="relevance")
+    assert "por relevancia" in rel
+    assert rel.index("code.exe") < rel.index("chrome.exe")
+
+    # Pagination via `after` in both recent and relevance modes.
+    for i in range(25):
+        sid = store.open_session(
+            T0 + (40 + i) * MIN,
+            Activity("active", "code.exe", None, f"paginacion item {i} " + "z" * 40),
+        )
+        store.close_session(sid, T0 + (41 + i) * MIN)
+    t_small = Tools(db_path=store.db_path, cfg=TimelineConfig(max_output_chars=700))
+    p1 = t_small.search("paginacion", sort="recent")
+    assert "Hay más resultados" in p1
+    marker = "after='"
+    after_val = p1[p1.index(marker) + len(marker) : p1.index("')", p1.index(marker))]
+    p2 = t_small.search("paginacion", sort="recent", after=after_val)
+    assert "paginacion" in p2 and p2 != p1
+
+    r1 = t_small.search("paginacion", sort="relevance")
+    assert "Hay más resultados" in r1 and "sort='relevance'" in r1
+    after_off = r1[r1.index(marker) + len(marker) : r1.index("')", r1.index(marker))]
+    assert int(after_off) > 0
+    r2 = t_small.search("paginacion", sort="relevance", after=after_off)
+    assert "paginacion" in r2 and r2 != r1
+
+
+def test_meetings_mcp_shows_service_title_and_notes(store):
+    m = store.open_meeting(T0, "chrome", service="Google Meet")
+    store.touch_meeting(m, T0 + 15 * MIN, closed=True)
+    update_meeting_meta(store.db_path, m, "Retrospectiva", "Mejorar tiempos de despliegue")
+    t = tools_for(store)
+    assert "Google Meet · chrome — Retrospectiva" in t.get_meetings("2026-09-30")
+    tr = t.get_meeting_transcript(m)
+    assert "Google Meet · chrome — Retrospectiva" in tr
+    assert "Notas: Mejorar tiempos de despliegue" in tr

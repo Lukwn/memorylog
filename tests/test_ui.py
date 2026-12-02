@@ -91,12 +91,13 @@ def test_rejects_foreign_host(env):
 
 def test_pages_render_with_security_headers(env):
     client = login(env[0])
-    for path in ("/day", "/search", "/settings"):
+    for path in ("/day", "/week", "/meetings", "/search", "/status", "/settings"):
         r = client.get(path)
         assert r.status_code == 200
         assert 'name="csrf-token" content="csrf-456"' in r.text
         assert "script-src 'self'" in r.headers["content-security-policy"]
     assert client.get("/static/day.js").status_code == 200
+    assert client.get("/static/meetings.js").status_code == 200
 
 
 def test_api_day_and_detail(env):
@@ -144,9 +145,11 @@ def test_day_includes_meetings_and_week_bins(env):
     store.touch_meeting(m, T0 + 8 * MIN, closed=True)
     store.close()
     day = client.get("/api/day?date=2026-09-30").json()
-    assert day["meetings"] == [
-        {"start": T0 + 2 * MIN, "end": T0 + 8 * MIN, "app": "Teams", "open": False}
-    ]
+    assert len(day["meetings"]) == 1
+    m_item = day["meetings"][0]
+    assert m_item["id"] == m
+    assert m_item["start"] == T0 + 2 * MIN and m_item["end"] == T0 + 8 * MIN
+    assert m_item["app"] == "Teams" and m_item["open"] is False
     week = client.get("/api/week?start=2026-10-01").json()  # a Thursday
     assert week["monday"] == "2026-09-28" and len(week["days"]) == 7
     wed = week["days"][2]
@@ -395,7 +398,11 @@ def test_security_apply_headers_sets_all_defences():
 
 def test_ui_assets_satisfy_csp_and_xss_rules():
     ui_dir = Path(ui_server.__file__).parent
-    for js in (ui_dir / "static").glob("*.js"):
+    js_files = list((ui_dir / "static").glob("*.js"))
+    html_files = list((ui_dir / "templates").glob("*.html"))
+    assert any(p.name == "meetings.js" for p in js_files)
+    assert any(p.name == "meetings.html" for p in html_files)
+    for js in js_files:
         raw = js.read_text(encoding="utf-8")
         # Strip block and line comments so doc comments like "without innerHTML" don't trip checks.
         code = re.sub(r"/\*.*?\*/", "", raw, flags=re.S)
@@ -404,7 +411,7 @@ def test_ui_assets_satisfy_csp_and_xss_rules():
         assert "outerHTML" not in code, f"outerHTML found in {js.name}"
         assert "insertAdjacentHTML" not in code, f"insertAdjacentHTML found in {js.name}"
         assert not re.search(r"\beval\s*\(", code), f"eval() found in {js.name}"
-    for html in (ui_dir / "templates").glob("*.html"):
+    for html in html_files:
         text = html.read_text(encoding="utf-8")
         assert not re.search(r"<script(?![^>]*\bsrc=)", text, re.I), (
             f"inline <script> found in {html.name}"
@@ -581,3 +588,321 @@ def test_quick_exclusion_endpoint(env):
         ).status_code
         == 400
     )
+
+
+# --- Tier 2 pure / non-anyio tests ---
+
+
+def _route_fn(app, path: str, method: str = "GET"):
+    for route in app.routes:
+        if getattr(route, "path", None) == path and method in getattr(route, "methods", set()):
+            return route.endpoint
+    raise KeyError((method, path))
+
+
+def _run_coro(coro):
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    raise RuntimeError("coroutine yielded unexpectedly")
+
+
+def test_settings_descriptions_advanced_and_local_choices(tmp_path, monkeypatch):
+    from memorylog.config import Settings
+
+    cfg = tmp_path / "config.toml"
+    data = tmp_path / "data"
+    cfg.write_text(
+        DEFAULT_CONFIG_TOML.replace(
+            '# data_dir = "D:/memorylog"', f"data_dir = '{data.as_posix()}'"
+        ),
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg, create=False)
+    # Create a fake downloaded Whisper model
+    m_dir = settings.paths.models / "large-v3-turbo"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("model.bin", "config.json", "tokenizer.json"):
+        (m_dir / fname).write_bytes(b"ok")
+
+    import memorylog.ocr.engine as ocr_engine
+
+    monkeypatch.setattr(ocr_engine, "available_languages", lambda: ["es-ES", "en-US"])
+
+    sections = settings_io.describe(settings)
+    missing_desc = [
+        f"{sec['name']}.{f['key']}"
+        for sec in sections
+        for f in sec["fields"]
+        if not f["description"]
+    ]
+    assert missing_desc == []
+
+    # Every Tier 2 config key has both a Spanish label and description
+    for key in (
+        "audio.battery_mode",
+        "audio.battery_cpu_threads",
+        "audio.cpu_affinity",
+        "audio.max_spool_mb",
+        "audio.worker_stall_s",
+        "audio.echo_prefilter",
+        "retention.ocr_text_days",
+        "timeline.fold_micro_switches",
+    ):
+        assert key in settings_io.LABELS
+        assert key in settings_io.DESCRIPTIONS
+
+    audio_sec = next(s for s in sections if s["name"] == "audio")
+    model_f = next(f for f in audio_sec["fields"] if f["key"] == "model")
+    assert model_f["type"] == "choice"
+    assert "large-v3-turbo" in model_f["choices"]
+    assert "descargado" in model_f["choice_labels"]["large-v3-turbo"]
+    assert any(f["advanced"] for f in audio_sec["fields"])
+    assert any(not f["advanced"] for f in audio_sec["fields"])
+
+    ocr_sec = next(s for s in sections if s["name"] == "ocr")
+    lang_f = next(f for f in ocr_sec["fields"] if f["key"] == "language")
+    assert lang_f["type"] == "choice"
+    assert lang_f["choices"][:3] == ["auto", "es-ES", "en-US"]
+    assert "instalado" in lang_f["choice_labels"]["es-ES"]
+
+    # Sanity check against default Settings()
+    assert len(settings_io.describe(Settings())) == len(settings_io.SECTIONS)
+
+
+def test_disk_usage_breakdown(tmp_path):
+    from memorylog.paths import DataPaths
+
+    paths = DataPaths(tmp_path)
+    paths.ensure()
+    paths.db.write_bytes(b"a" * 1000)
+    Path(f"{paths.db}-wal").write_bytes(b"b" * 250)
+    (paths.screenshots / "2026-09-30").mkdir(parents=True, exist_ok=True)
+    (paths.screenshots / "2026-09-30" / "1.jpg").write_bytes(b"c" * 400)
+    (paths.audio_spool / "chunk.wav").write_bytes(b"d" * 300)
+    paths.audio_archive.mkdir(parents=True, exist_ok=True)
+    (paths.audio_archive / "old.wav").write_bytes(b"e" * 200)
+    (paths.models / "small").mkdir(parents=True, exist_ok=True)
+    (paths.models / "small" / "model.bin").write_bytes(b"f" * 500)
+
+    usage = ui_server.disk_usage(paths)
+    assert usage == {
+        "db_bytes": 1250,
+        "screenshots_bytes": 400,
+        "audio_spool_bytes": 300,
+        "audio_archive_bytes": 200,
+        "models_bytes": 500,
+        "total_bytes": 2650,
+    }
+
+
+def test_adjacent_and_monitor_shots_sync(tmp_path):
+    db = tmp_path / "memorylog.db"
+    store = Store(db)
+    s = store.open_session(T0, Activity("active", "code.exe", None, "a.py"))
+    store.close_session(s, T0 + 10 * MIN)
+    s1 = store.add_screenshot(T0 + MIN, 1, "screenshots/1.jpg", "0" * 16, s)
+    s2 = store.add_screenshot(T0 + 2 * MIN, 1, "screenshots/2a.jpg", "0" * 16, s)
+    s2b = store.add_screenshot(T0 + 2 * MIN + 500, 2, "screenshots/2b.jpg", "0" * 16, s)
+    s3 = store.add_screenshot(T0 + 3 * MIN, 1, "screenshots/3.jpg", "0" * 16, s)
+    store.close()
+
+    prev_id, next_id, monitors = ui_server._adjacent_and_monitor_shots(db, s2, T0 + 2 * MIN)
+    assert prev_id == s1
+    assert next_id == s2b
+    assert [m["monitor"] for m in monitors] == [1, 2]
+    assert [m["id"] for m in monitors] == [s2, s2b]
+
+    prev3, next3, _ = ui_server._adjacent_and_monitor_shots(db, s3, T0 + 3 * MIN)
+    assert prev3 == s2b and next3 is None
+
+
+def test_search_grouping_filter_sort_and_pagination_sync(tmp_path):
+    cfg = tmp_path / "config.toml"
+    data = tmp_path / "data"
+    cfg.write_text(
+        DEFAULT_CONFIG_TOML.replace(
+            '# data_dir = "D:/memorylog"', f"data_dir = '{data.as_posix()}'"
+        ),
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg, create=False)
+    settings.paths.ensure()
+    store = Store(settings.paths.db)
+    # Three consecutive near-identical title hits in code.exe + one in chrome.exe
+    for i in range(3):
+        sid = store.open_session(
+            T0 + i * MIN, Activity("active", "code.exe", None, "presupuesto mensual")
+        )
+        store.close_session(sid, T0 + i * MIN + 30_000)
+    sid_c = store.open_session(
+        T0 + 30 * MIN, Activity("active", "chrome.exe", None, "presupuesto anual")
+    )
+    store.close_session(sid_c, T0 + 31 * MIN)
+    store.close()
+
+    app = ui_server.create_app(settings, cfg, TOKEN, CSRF, {"testserver"})
+    search_fn = _route_fn(app, "/api/search")
+
+    # Default returns grouped list (3 code.exe hits collapse into 1 ×3 group)
+    res = search_fn(q="presupuesto")
+    assert isinstance(res, list)
+    assert len(res) == 2
+    assert res[0]["who"] == "chrome.exe" and res[0]["count"] == 1
+    assert res[1]["who"] == "code.exe" and res[1]["count"] == 3
+
+    # App filter narrows to code.exe only
+    filtered = search_fn(q="presupuesto", app="code", paged=1)
+    assert filtered["raw_count"] == 3
+    assert len(filtered["hits"]) == 1 and filtered["hits"][0]["count"] == 3
+
+    # Pagination with limit=2 splits cleanly
+    page1 = search_fn(q="presupuesto", limit=2, paged=1, grouped=0)
+    assert page1["has_more"] is True and page1["next_after"] is not None
+    assert len(page1["hits"]) == 2
+    page2 = search_fn(q="presupuesto", limit=2, paged=1, grouped=0, after=page1["next_after"])
+    assert len(page2["hits"]) == 2 and page2["has_more"] is False
+
+    # Relevance sort accepted; invalid sort rejected with 400
+    rel = search_fn(q="presupuesto", sort="relevance", paged=1)
+    assert len(rel["hits"]) >= 1
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as exc:
+        search_fn(q="presupuesto", sort="bogus")
+    assert exc.value.status_code == 400
+
+
+def test_meetings_and_processing_endpoints_sync(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.toml"
+    data = tmp_path / "data"
+    cfg.write_text(
+        DEFAULT_CONFIG_TOML.replace(
+            '# data_dir = "D:/memorylog"', f"data_dir = '{data.as_posix()}'"
+        ),
+        encoding="utf-8",
+    )
+    settings = load_settings(cfg, create=False)
+    settings.paths.ensure()
+    store = Store(settings.paths.db)
+    s = store.open_session(T0, Activity("active", "ms-teams.exe", None, "Daily Standup"))
+    store.close_session(s, T0 + 15 * MIN)
+    rel = "screenshots/2026-09-30/090500_m1.jpg"
+    (data / rel).parent.mkdir(parents=True, exist_ok=True)
+    noise_image(1).save(data / rel, "JPEG")
+    store.add_screenshot(T0 + 5 * MIN, 1, rel, "0" * 16, s)
+    mid = store.open_meeting(T0 + 2 * MIN, "Teams")
+    store.touch_meeting(mid, T0 + 12 * MIN, closed=True)
+    open_mid = store.open_meeting(T0 + 20 * MIN, "Zoom")
+    store.add_audio_segments(
+        "k1",
+        "mic",
+        None,
+        "es",
+        [(T0 + 3 * MIN, T0 + 4 * MIN, "revisamos los hitos", 0.9)],
+    )
+    store.add_audio_segments(
+        "k2",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [(T0 + 5 * MIN, T0 + 6 * MIN, "todo en fecha", 0.92)],
+    )
+    store.close()
+
+    monkeypatch.setattr(ui_server, "worker_running", lambda: False)
+    app = ui_server.create_app(settings, cfg, TOKEN, CSRF, {"testserver"})
+
+    list_fn = _route_fn(app, "/api/meetings")
+    listed = list_fn()["meetings"]
+    assert [m["id"] for m in listed] == [open_mid, mid]
+    closed_item = next(m for m in listed if m["id"] == mid)
+    assert closed_item["segment_count"] == 2
+
+    det_fn = _route_fn(app, "/api/meetings/{meeting_id}")
+    det = det_fn(meeting_id=mid)
+    assert det["meeting"]["id"] == mid
+    assert [t["speaker"] for t in det["transcript"]] == ["Tú", "ms-teams.exe"]
+    assert len(det["shots"]) == 1
+
+    # Processing endpoint includes active meeting from DB and disk breakdown
+    proc = _route_fn(app, "/api/processing")()
+    assert len(proc["collector"]["active_meetings"]) == 1
+    assert proc["collector"]["active_meetings"][0]["id"] == open_mid
+    assert proc["disk"]["db_bytes"] > 0
+    assert proc["disk"]["total_bytes"] >= proc["disk"]["db_bytes"]
+
+    # POST /api/meetings/{id}: works on v6 schema (or returns 409 on pre-v6)
+    class _FakeReq:
+        def __init__(self, payload):
+            self._p = payload
+
+        async def json(self):
+            return self._p
+
+    post_fn = _route_fn(app, "/api/meetings/{meeting_id}", "POST")
+    # Ensure v6 columns exist to verify full update path cleanly
+    import sqlite3
+
+    conn = sqlite3.connect(settings.paths.db)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
+    if "title" not in cols:
+        conn.execute("ALTER TABLE meetings ADD COLUMN service TEXT")
+        conn.execute("ALTER TABLE meetings ADD COLUMN title TEXT")
+        conn.execute("ALTER TABLE meetings ADD COLUMN notes TEXT")
+        conn.commit()
+    conn.close()
+
+    upd = _run_coro(post_fn(mid, _FakeReq({"title": "Daily Q4", "notes": "Revisar despliegue"})))
+    assert upd["ok"] is True
+    conn = sqlite3.connect(settings.paths.db)
+    row = conn.execute("SELECT title, notes FROM meetings WHERE id = ?", (mid,)).fetchone()
+    conn.close()
+    assert row == ("Daily Q4", "Revisar despliegue")
+
+
+# --- Tier 2 HTTP / FastAPI integration tests ---
+
+
+def test_meetings_http_routes_and_csrf(env):
+    client, config, _ = env
+    login(client)
+    settings = load_settings(config, create=False)
+    store = Store(settings.paths.db)
+    mid = store.open_meeting(T0 + 2 * MIN, "Teams")
+    store.touch_meeting(mid, T0 + 8 * MIN, closed=True)
+    store.close()
+
+    assert client.get("/meetings").status_code == 200
+    listed = client.get("/api/meetings").json()
+    assert listed["meetings"][0]["id"] == mid
+    det = client.get(f"/api/meetings/{mid}").json()
+    assert det["meeting"]["app"] == "Teams"
+    assert len(det["transcript"]) == 1
+
+    # Missing CSRF rejected
+    assert client.post(f"/api/meetings/{mid}", json={"title": "Sync"}).status_code == 403
+    assert client.get("/api/meetings/99999").status_code == 404
+
+
+def test_search_http_filters_and_pagination(env):
+    client = login(env[0])
+    r = client.get("/api/search?q=presupuesto&paged=1&sort=recent")
+    assert r.status_code == 200
+    body = r.json()
+    assert len(body["hits"]) == 1 and body["has_more"] is False
+    assert client.get("/api/search?q=presupuesto&sort=bad").status_code == 400
+
+
+def test_processing_http_includes_disk_and_active_meeting(env, monkeypatch):
+    client, config, _ = env
+    login(client)
+    settings = load_settings(config, create=False)
+    store = Store(settings.paths.db)
+    store.open_meeting(T0 + 20 * MIN, "Zoom")
+    store.close()
+    monkeypatch.setattr(ui_server, "worker_running", lambda: False)
+    body = client.get("/api/processing").json()
+    assert body["disk"]["total_bytes"] > 0
+    assert body["collector"]["active_meetings"][0]["app"] == "Zoom"

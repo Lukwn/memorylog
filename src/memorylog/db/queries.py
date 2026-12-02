@@ -11,10 +11,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from memorylog.db.schema import connect
-from memorylog.models import AudioSegmentRow, SessionRow
+from memorylog.models import AudioSegmentRow, Meeting, MeetingRow, SessionRow
 
 _SESSION_COLS = "id, start_ts, end_ts, state, process_name, exe_path, window_title, closed"
 _AUDIO_COLS = "id, start_ts, end_ts, source, source_process, transcript, language, confidence"
+_MEETING_TITLE_MAX = 200
+_MEETING_NOTES_MAX = 10_000
 
 
 def _row(r: sqlite3.Row) -> SessionRow:
@@ -68,17 +70,17 @@ def _shot_row(r: sqlite3.Row) -> ScreenshotRow:
     )
 
 
-@dataclass(frozen=True)
-class MeetingRow:
-    id: int
-    start_ts: int
-    end_ts: int
-    app: str
-    closed: bool
-
-    @property
-    def duration_ms(self) -> int:
-        return max(0, self.end_ts - self.start_ts)
+def _meeting_row(r: sqlite3.Row) -> MeetingRow:
+    return MeetingRow(
+        id=r["id"],
+        start_ts=r["start_ts"],
+        end_ts=r["end_ts"],
+        app=r["app"],
+        closed=bool(r["closed"]),
+        service=r["service"],
+        title=r["title"],
+        notes=r["notes"],
+    )
 
 
 @dataclass(frozen=True)
@@ -100,9 +102,16 @@ class Reader:
         self._has_audio = version >= 2
         self._has_ocr = version >= 3
         self._has_meetings = version >= 4
+        self._has_meeting_meta = version >= 6
 
     def close(self) -> None:
         self._conn.close()
+
+    @property
+    def _meeting_cols(self) -> str:
+        if self._has_meeting_meta:
+            return "id, start_ts, end_ts, app, closed, service, title, notes"
+        return "id, start_ts, end_ts, app, closed, NULL AS service, NULL AS title, NULL AS notes"
 
     def sessions_between(self, start_ts: int, end_ts: int) -> list[SessionRow]:
         """Sessions overlapping [start_ts, end_ts), including the open one."""
@@ -132,37 +141,91 @@ class Reader:
         if not self._has_meetings:
             return []
         rows = self._conn.execute(
-            "SELECT id, start_ts, end_ts, app, closed FROM meetings"
+            f"SELECT {self._meeting_cols} FROM meetings"
             " WHERE start_ts < ? AND end_ts > ? ORDER BY start_ts",
             (end_ts, start_ts),
         ).fetchall()
-        return [
-            MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
-            for r in rows
-        ]
+        return [_meeting_row(r) for r in rows]
 
     def meeting(self, meeting_id: int) -> MeetingRow | None:
         if not self._has_meetings:
             return None
         r = self._conn.execute(
-            "SELECT id, start_ts, end_ts, app, closed FROM meetings WHERE id = ?",
+            f"SELECT {self._meeting_cols} FROM meetings WHERE id = ?",
             (meeting_id,),
         ).fetchone()
-        if r is None:
-            return None
-        return MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
+        return _meeting_row(r) if r else None
+
+    def meeting_by_id(self, meeting_id: int) -> Meeting | None:
+        return self.meeting(meeting_id)
+
+    def meetings_recent(
+        self,
+        limit: int = 100,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+    ) -> list[Meeting]:
+        if not self._has_meetings:
+            return []
+        sql = f"SELECT {self._meeting_cols} FROM meetings WHERE 1=1"
+        params: list[object] = []
+        if start_ms is not None:
+            sql += " AND end_ts > ?"
+            params.append(start_ms)
+        if end_ms is not None:
+            sql += " AND start_ts < ?"
+            params.append(end_ms)
+        sql += " ORDER BY start_ts DESC, id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        return [_meeting_row(r) for r in rows]
 
     def open_meetings(self) -> list[MeetingRow]:
         if not self._has_meetings:
             return []
         rows = self._conn.execute(
-            "SELECT id, start_ts, end_ts, app, closed FROM meetings"
-            " WHERE closed = 0 ORDER BY start_ts"
+            f"SELECT {self._meeting_cols} FROM meetings WHERE closed = 0 ORDER BY start_ts"
         ).fetchall()
-        return [
-            MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
-            for r in rows
-        ]
+        return [_meeting_row(r) for r in rows]
+
+    def db_stats(self) -> dict[str, int | None]:
+        """Row counts per table, FTS row count, schema version, and timestamp span."""
+        ws_row = self._conn.execute(
+            "SELECT count(*), MIN(start_ts), MAX(end_ts) FROM window_sessions"
+        ).fetchone()
+        ss_count = self._conn.execute("SELECT count(*) FROM screenshots").fetchone()[0]
+        as_count = (
+            self._conn.execute("SELECT count(*) FROM audio_segments").fetchone()[0]
+            if self._has_audio
+            else 0
+        )
+        m_count = (
+            self._conn.execute("SELECT count(*) FROM meetings").fetchone()[0]
+            if self._has_meetings
+            else 0
+        )
+        fts_count = self._conn.execute("SELECT count(*) FROM search_fts").fetchone()[0]
+        cur_count = self._conn.execute("SELECT count(*) FROM cursors").fetchone()[0]
+        earliest, latest = ws_row[1], ws_row[2]
+        if self._has_audio:
+            a_span = self._conn.execute(
+                "SELECT MIN(start_ts), MAX(end_ts) FROM audio_segments"
+            ).fetchone()
+            if a_span[0] is not None:
+                earliest = a_span[0] if earliest is None else min(earliest, a_span[0])
+            if a_span[1] is not None:
+                latest = a_span[1] if latest is None else max(latest, a_span[1])
+        return {
+            "schema_version": self.schema_version,
+            "window_sessions": ws_row[0],
+            "screenshots": ss_count,
+            "audio_segments": as_count,
+            "meetings": m_count,
+            "search_fts": fts_count,
+            "cursors": cur_count,
+            "earliest_ts": earliest,
+            "latest_ts": latest,
+        }
 
     def audio_between(self, start_ts: int, end_ts: int) -> list[AudioSegmentRow]:
         if not self._has_audio:
@@ -311,6 +374,11 @@ class Reader:
         end_ts: int | None,
         limit: int,
         kinds: tuple[str, ...] | None = None,
+        *,
+        app: str | None = None,
+        sort: str = "recent",
+        after: int | None = None,
+        offset: int = 0,
     ) -> list[SearchHit]:
         sql = (
             "SELECT f.kind, f.ts, f.ref_id,"
@@ -327,8 +395,44 @@ class Reader:
         if end_ts is not None:
             sql += " AND f.ts < ?"
             params.append(end_ts)
-        sql += " ORDER BY f.ts DESC LIMIT ?"
+        if after is not None and sort == "recent":
+            sql += " AND f.ts < ?"
+            params.append(after)
+        if app and app.strip():
+            app_low = app.strip().lower()
+            app_clauses = [
+                "(f.kind = 'title' AND EXISTS ("
+                " SELECT 1 FROM window_sessions w"
+                " WHERE w.id = f.ref_id AND LOWER(w.process_name) = ?))",
+                "(f.kind = 'ocr' AND EXISTS ("
+                " SELECT 1 FROM screenshots s"
+                " JOIN window_sessions w ON w.id = s.window_session_id"
+                " WHERE s.id = f.ref_id AND LOWER(w.process_name) = ?))",
+            ]
+            params.extend([app_low, app_low])
+            if self._has_audio:
+                if app_low in ("mic", "micrófono", "microfono"):
+                    app_clauses.append(
+                        "(f.kind = 'audio' AND EXISTS ("
+                        " SELECT 1 FROM audio_segments a"
+                        " WHERE a.id = f.ref_id AND a.source = 'mic'))"
+                    )
+                else:
+                    app_clauses.append(
+                        "(f.kind = 'audio' AND EXISTS ("
+                        " SELECT 1 FROM audio_segments a"
+                        " WHERE a.id = f.ref_id AND LOWER(a.source_process) = ?))"
+                    )
+                    params.append(app_low)
+            sql += " AND (" + " OR ".join(app_clauses) + ")"
+        if sort == "relevance":
+            sql += " ORDER BY bm25(search_fts) ASC, f.ts DESC LIMIT ?"
+        else:
+            sql += " ORDER BY f.ts DESC, f.rowid ASC LIMIT ?"
         params.append(limit)
+        if offset > 0:
+            sql += " OFFSET ?"
+            params.append(offset)
         rows = self._conn.execute(sql, params).fetchall()
         title_ids = [r["ref_id"] for r in rows if r["kind"] == "title"]
         audio_ids = [r["ref_id"] for r in rows if r["kind"] == "audio"] if self._has_audio else []
@@ -441,5 +545,39 @@ def advance_cursor(db_path: Path, name: str, up_to_ts: int, now_ts: int) -> int:
                 (name, target, last_id, last_audio_id),
             )
             return target
+    finally:
+        conn.close()
+
+
+def update_meeting_meta(
+    db_path: Path, meeting_id: int, title: str | None, notes: str | None
+) -> bool:
+    """Update user-editable title and notes on a meeting row (narrow UI write exception).
+
+    Returns False if the DB is pre-v6 or the meeting does not exist. Raises ValueError
+    if title/notes exceed length limits.
+    """
+    clean_title = title.strip() if title is not None else None
+    if clean_title == "":
+        clean_title = None
+    clean_notes = notes.strip() if notes is not None else None
+    if clean_notes == "":
+        clean_notes = None
+    if clean_title is not None and len(clean_title) > _MEETING_TITLE_MAX:
+        raise ValueError(f"El título no puede superar {_MEETING_TITLE_MAX} caracteres.")
+    if clean_notes is not None and len(clean_notes) > _MEETING_NOTES_MAX:
+        raise ValueError(f"Las notas no pueden superar {_MEETING_NOTES_MAX} caracteres.")
+
+    conn = connect(db_path)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version < 6:
+            return False
+        with conn:
+            cur = conn.execute(
+                "UPDATE meetings SET title = ?, notes = ? WHERE id = ?",
+                (clean_title, clean_notes, meeting_id),
+            )
+            return cur.rowcount > 0
     finally:
         conn.close()

@@ -64,7 +64,12 @@ def _key(s: SessionRow) -> tuple[str, str | None]:
     return (s.state, None)
 
 
-def build_blocks(sessions: list[SessionRow], min_block_ms: int) -> list[Block]:
+def build_blocks(
+    sessions: list[SessionRow],
+    min_block_ms: int,
+    *,
+    fold_micro_switches: bool = True,
+) -> list[Block]:
     merged: list[Block] = []
     for s in sessions:
         prev = merged[-1] if merged else None
@@ -88,7 +93,40 @@ def build_blocks(sessions: list[SessionRow], min_block_ms: int) -> list[Block]:
         if s.window_title:
             block.titles[s.window_title] += s.duration_ms
         merged.append(block)
+    if fold_micro_switches and min_block_ms > 0:
+        merged = _fold_micro_switches(merged, min_block_ms)
     return _group_brief(merged, min_block_ms)
+
+
+def _fold_micro_switches(blocks: list[Block], min_block_ms: int) -> list[Block]:
+    """Fold brief single-app glances `A -> B (< min_block_ms) -> A` into `A`.
+
+    Never folds non-active states (excluded, idle, locked, paused, gap).
+    """
+    out: list[Block] = []
+    i = 0
+    n = len(blocks)
+    while i < n:
+        b = blocks[i]
+        if (
+            out
+            and out[-1].kind == "app"
+            and b.kind == "app"
+            and b.duration_ms < min_block_ms
+            and not b.open
+            and i + 1 < n
+            and blocks[i + 1].kind == "app"
+            and _block_key(out[-1]) == _block_key(blocks[i + 1])
+        ):
+            nxt = blocks[i + 1]
+            out[-1].end = max(out[-1].end, nxt.end)
+            out[-1].open = out[-1].open or nxt.open
+            out[-1].titles.update(nxt.titles)
+            i += 2
+            continue
+        out.append(b)
+        i += 1
+    return out
 
 
 def _block_key(b: Block) -> tuple[str, str | None]:
@@ -156,8 +194,29 @@ def render_block(b: Block, cfg: TimelineConfig) -> str:
     return line + " (en curso)" if b.open else line
 
 
-def render_meeting_line(m) -> str:
-    line = f"{hm(m.start_ts)}–{hm(m.end_ts)} {fmt_duration(m.duration_ms)} 📞 reunión ({m.app})"
+def meeting_app_label(m) -> str:
+    service = getattr(m, "service", None)
+    if service and service.lower() != m.app.lower():
+        return f"{service} · {m.app}"
+    return m.app
+
+
+def render_meeting_line(
+    m,
+    audio_spans: list[AudioSpan] | None = None,
+    excerpt_chars: int = 80,
+) -> str:
+    label = meeting_app_label(m)
+    title = getattr(m, "title", None)
+    title_part = f" — {_truncate(title, 80)}" if title else ""
+    line = (
+        f"{hm(m.start_ts)}–{hm(m.end_ts)} {fmt_duration(m.duration_ms)}"
+        f" 📞 reunión ({label}){title_part}"
+    )
+    if audio_spans:
+        speech_ms = sum(s.speech_ms for s in audio_spans)
+        excerpt = _truncate(" ".join(s.text for s in audio_spans), excerpt_chars)
+        line += f" · ♪ {fmt_duration(speech_ms)} voz: «{excerpt}» · get_meeting_transcript({m.id})"
     return line + " (en curso)" if not getattr(m, "closed", True) else line
 
 
@@ -167,9 +226,14 @@ def render_items(
     audio_spans: list[AudioSpan] | None = None,
     excerpt_chars: int = 80,
     meetings: list | None = None,
+    meeting_audio: dict[int, list[AudioSpan]] | None = None,
 ) -> list[tuple[int, str]]:
     """(start_ts, line) for meetings, window blocks and audio spans, by start time."""
-    items = [(m.start_ts, -1, render_meeting_line(m)) for m in meetings or []]
+    ma = meeting_audio or {}
+    items = [
+        (m.start_ts, -1, render_meeting_line(m, ma.get(m.id), excerpt_chars=excerpt_chars))
+        for m in meetings or []
+    ]
     items += [(b.start, 0, render_block(b, cfg)) for b in blocks]
     items += [(s.start, 1, render_audio_line(s, excerpt_chars)) for s in audio_spans or []]
     items.sort(key=lambda it: (it[0], it[1]))
@@ -361,7 +425,9 @@ def render_timeline(
     if not clipped and not audio and not meetings:
         return render_header(start, end, {}) + "\nSin actividad registrada en este rango."
     app_totals, state_totals = totals(clipped)
-    blocks = build_blocks(clipped, cfg.min_block_s * 1000)
+    blocks = build_blocks(
+        clipped, cfg.min_block_s * 1000, fold_micro_switches=cfg.fold_micro_switches
+    )
     head = render_header(start, end, state_totals)
     if after_ts is not None:
         head += f" · continuación desde {hm(after_ts)}"
@@ -372,12 +438,32 @@ def render_timeline(
     if meetings:
         total = sum(m.duration_ms for m in meetings)
         tail.append(f"Reuniones: {len(meetings)} · {fmt_duration(total)}")
+    # Collapse audio segments falling inside a detected meeting under its 📞 line.
+    meeting_audio: dict[int, list[AudioSpan]] = {}
+    standalone_audio: list[AudioSegmentRow] = []
+    if meetings and audio:
+        per_meeting: dict[int, list[AudioSegmentRow]] = {m.id: [] for m in meetings}
+        for seg in audio:
+            matched = next(
+                (m for m in meetings if seg.start_ts < m.end_ts and seg.end_ts > m.start_ts),
+                None,
+            )
+            if matched is not None:
+                per_meeting[matched.id].append(seg)
+            else:
+                standalone_audio.append(seg)
+        for mid, segs in per_meeting.items():
+            if segs:
+                meeting_audio[mid] = merge_audio(segs, AUDIO_MERGE_GAP_MS)
+    else:
+        standalone_audio = audio
     items = render_items(
         blocks,
         cfg,
-        merge_audio(audio, AUDIO_MERGE_GAP_MS),
+        merge_audio(standalone_audio, AUDIO_MERGE_GAP_MS),
         excerpt_chars=excerpt_chars,
         meetings=meetings,
+        meeting_audio=meeting_audio,
     )
     hint = more_hint or (lambda ts: f"Hay más desde {hm(ts)}: pide un rango más corto.")
     return paged_output([head], items, tail, cfg.max_output_chars, after_ts, hint)

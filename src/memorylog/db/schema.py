@@ -96,6 +96,12 @@ MIGRATIONS: dict[int, str] = {
     CREATE INDEX IF NOT EXISTS ix_meetings_open ON meetings (start_ts) WHERE closed = 0;
     CREATE INDEX IF NOT EXISTS ix_meetings_end ON meetings (end_ts);
     """,
+    6: """
+    -- Meeting metadata: browser service label + user-editable title and notes.
+    ALTER TABLE meetings ADD COLUMN service TEXT;
+    ALTER TABLE meetings ADD COLUMN title TEXT;
+    ALTER TABLE meetings ADD COLUMN notes TEXT;
+    """,
 }
 
 OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
@@ -121,10 +127,22 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
+def _migrate_v6(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
+    with conn:
+        for col in ("service", "title", "notes"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE meetings ADD COLUMN {col} TEXT")
+        conn.execute("PRAGMA user_version=6")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
     for version in sorted(v for v in MIGRATIONS if v > current):
-        conn.executescript(
-            "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"
-        )
+        if version == 6:
+            _migrate_v6(conn)
+        else:
+            conn.executescript(
+                "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"
+            )
     return conn.execute("PRAGMA user_version").fetchone()[0]

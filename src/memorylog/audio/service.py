@@ -14,7 +14,9 @@ from pathlib import Path
 from memorylog.audio import models
 from memorylog.audio.attribution import Attribution, PycawSampler
 from memorylog.audio.capture import AudioPipeline, default_device_id, run_capture
+from memorylog.audio.echo import SystemAudioBuffer
 from memorylog.audio.ingest import ingest_results
+from memorylog.audio.power import PowerStatus, get_power_status
 from memorylog.audio.spool import Spool
 from memorylog.collector.exclusions import ExclusionMatcher
 from memorylog.config import Settings
@@ -84,6 +86,10 @@ class AudioService:
         allowed: Callable[[str], bool],
         notify: Callable[[str], None] = lambda _msg: None,
         on_status: Callable[[str], None] = lambda _status: None,
+        *,
+        power_status_fn: Callable[[], PowerStatus] = get_power_status,
+        spawn_worker_fn: Callable[..., subprocess.Popen] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.settings = settings
         self.cfg = settings.audio
@@ -92,13 +98,22 @@ class AudioService:
         self.allowed = allowed
         self.notify = notify
         self.on_status = on_status
+        self._power_status_fn = power_status_fn
+        self._spawn_worker_fn = spawn_worker_fn or spawn_worker
+        self._clock = clock
         self.spool = Spool(settings.paths.audio_spool)
         self.pipelines: list[AudioPipeline] = []
         self._threads: list[threading.Thread] = []
         self._stop = threading.Event()
         self._worker: subprocess.Popen | None = None
+        self._worker_threads: int | None = None
         self._worker_started_at = 0.0
         self._worker_retry_at = 0.0
+        self._reconfigure_after_key: str | None = None
+        self._watchdog_key: str | None = None
+        self._watchdog_pending = 0
+        self._watchdog_since = 0.0
+        self._echo_buffer: SystemAudioBuffer | None = None
         self._job: _WorkerJob | None = None
         self.status = "desactivado"
         self._echo_ms = round(self.cfg.echo_window_s * 1000)
@@ -115,7 +130,14 @@ class AudioService:
                 "Ejecuta `memorylog audio download-model`."
             )
             return
+        self.spool.cleanup_tmp()
         matcher = ExclusionMatcher(self.settings.exclusions)
+        if (
+            self.cfg.capture_system
+            and self.cfg.capture_mic
+            and getattr(self.cfg, "echo_prefilter", True)
+        ):
+            self._echo_buffer = SystemAudioBuffer()
         if self.cfg.capture_system:
             # Always monitor sounding processes when process exclusions are configured,
             # even if attribute_process=False (so excluded chunks still never hit disk).
@@ -135,6 +157,7 @@ class AudioService:
                     device_id=default_device_id,
                     store_process=self.cfg.attribute_process,
                     flush_on_release=lambda: False,
+                    echo_buffer=self._echo_buffer,
                 )
             )
         if self.cfg.capture_mic:
@@ -149,6 +172,7 @@ class AudioService:
                     # Flush trailing mic speech when a meeting ends (system still allowed),
                     # but drop buffered audio on pause/lock (system disallowed).
                     flush_on_release=lambda: self.allowed("system"),
+                    echo_buffer=self._echo_buffer,
                 )
             )
         # One thread owns PortAudio for every source (it is not thread-safe).
@@ -167,18 +191,18 @@ class AudioService:
         self._stop.set()
         for t in self._threads:
             t.join(timeout=5)
-        try:
-            ingest_results(
-                self.store, self.spool, self._archive_dir(), self._echo_ms, self.cfg.min_confidence
-            )
-        except Exception as exc:
-            log.warning("final audio ingest failed: %s", describe_error(exc))
-        if self._worker is not None and self._worker.poll() is None:
-            self._worker.terminate()
+        if self.store is not None:
             try:
-                self._worker.wait(5)
-            except subprocess.TimeoutExpired:
-                self._worker.kill()
+                ingest_results(
+                    self.store,
+                    self.spool,
+                    self._archive_dir(),
+                    self._echo_ms,
+                    self.cfg.min_confidence,
+                )
+            except Exception as exc:
+                log.warning("final audio ingest failed: %s", describe_error(exc))
+        self._terminate_worker()
         if self._job is not None:
             self._job.close()
             self._job = None
@@ -191,48 +215,169 @@ class AudioService:
             self.status = status
             self.on_status(status)
 
+    def _safe_power_status(self) -> PowerStatus:
+        try:
+            return self._power_status_fn()
+        except Exception:
+            return PowerStatus(on_ac=True, battery_pct=None, battery_saver=False)
+
+    def _power_policy(self, power: PowerStatus) -> tuple[bool, int, str | None]:
+        mode = getattr(self.cfg, "battery_mode", "throttle")
+        bat_threads = max(1, int(getattr(self.cfg, "battery_cpu_threads", 2)))
+        if power.battery_saver and mode != "full":
+            return False, 0, "en pausa (ahorro)"
+        if not power.on_ac:
+            if mode == "pause":
+                return False, 0, "en pausa (batería)"
+            if mode == "throttle":
+                return True, min(self.cfg.cpu_threads, bat_threads), None
+        return True, self.cfg.cpu_threads, None
+
+    def _terminate_worker(self) -> None:
+        if self._worker is not None and self._worker.poll() is None:
+            self._worker.terminate()
+            try:
+                self._worker.wait(5)
+            except subprocess.TimeoutExpired:
+                self._worker.kill()
+        self._worker = None
+        self._worker_threads = None
+        self._reconfigure_after_key = None
+        self._watchdog_key = None
+
+    def _reap_worker(self, now: float) -> None:
+        if self._worker is None:
+            return
+        code = self._worker.poll()
+        if code is None:
+            return
+        self._worker = None
+        self._worker_threads = None
+        self._reconfigure_after_key = None
+        self._watchdog_key = None
+        if code != 0:
+            log.warning("audio worker exited with code %d", code)
+            self._worker_retry_at = now + _WORKER_RETRY_S
+        elif now - self._worker_started_at < _SUPERVISE_S:
+            # Exited cleanly almost immediately (e.g. another worker holds the mutex).
+            self._worker_retry_at = now + _WORKER_BUSY_RETRY_S
+
+    def _supervise_once(self) -> None:
+        results_before = len(self.spool.result_keys())
+        if self.store is not None:
+            ingest_results(
+                self.store,
+                self.spool,
+                self._archive_dir(),
+                self._echo_ms,
+                self.cfg.min_confidence,
+            )
+        max_spool_mb = int(getattr(self.cfg, "max_spool_mb", 500))
+        if max_spool_mb > 0:
+            self.spool.enforce_cap(max_spool_mb)
+
+        now = self._clock()
+        self._reap_worker(now)
+        pending_keys = self.spool.pending_keys()
+        pending = len(pending_keys)
+        oldest_key = pending_keys[0] if pending_keys else None
+
+        # Progress watchdog: restart a live worker that makes zero progress for worker_stall_s.
+        if self._worker is not None and pending > 0:
+            progressed = (
+                results_before > 0
+                or self._watchdog_key is None
+                or oldest_key != self._watchdog_key
+                or pending < self._watchdog_pending
+            )
+            if progressed:
+                self._watchdog_key = oldest_key
+                self._watchdog_pending = pending
+                self._watchdog_since = now
+            else:
+                stall_s = int(getattr(self.cfg, "worker_stall_s", 300))
+                if stall_s > 0 and now - self._watchdog_since >= stall_s:
+                    log.warning(
+                        "audio worker stalled for %ds with %d pending chunks; restarting",
+                        int(now - self._watchdog_since),
+                        pending,
+                    )
+                    self._terminate_worker()
+                    self._worker_retry_at = 0.0
+                    self._watchdog_since = now
+        else:
+            self._watchdog_key = None
+            self._watchdog_pending = pending
+            self._watchdog_since = now
+
+        power = self._safe_power_status()
+        allow_worker, target_threads, pause_status = self._power_policy(power)
+        cpu_affinity = getattr(self.cfg, "cpu_affinity", "auto")
+
+        if not allow_worker:
+            self._reconfigure_after_key = None
+            if self._worker is not None and pending == 0:
+                self._terminate_worker()
+            assert pause_status is not None
+            self._set_status(f"{pause_status} · {pending} pendientes" if pending else pause_status)
+            return
+
+        if self._worker is not None and self._worker_threads != target_threads:
+            if pending == 0:
+                self._terminate_worker()
+            elif self._reconfigure_after_key is None:
+                # Let the current chunk finish before restarting with the new thread count.
+                self._reconfigure_after_key = oldest_key
+            elif oldest_key != self._reconfigure_after_key or results_before > 0:
+                self._terminate_worker()
+        else:
+            self._reconfigure_after_key = None
+
+        if pending:
+            self._ensure_worker(target_threads, cpu_affinity)
+        self._set_status(f"{pending} pendientes" if pending else "activo")
+
     def _supervise(self) -> None:
         while not self._stop.wait(_SUPERVISE_S):
             try:
-                ingest_results(
-                    self.store,
-                    self.spool,
-                    self._archive_dir(),
-                    self._echo_ms,
-                    self.cfg.min_confidence,
-                )
-                pending = self.spool.pending_count()
-                if pending:
-                    self._ensure_worker()
-                self._set_status(f"{pending} pendientes" if pending else "activo")
+                self._supervise_once()
             except Exception as exc:
                 log.error("audio supervisor error: %s", describe_error(exc))
 
-    def _ensure_worker(self) -> None:
-        now = time.monotonic()
-        if self._worker is not None:
-            code = self._worker.poll()
-            if code is None:
-                return
-            self._worker = None
-            if code != 0:
-                log.warning("audio worker exited with code %d", code)
-                self._worker_retry_at = now + _WORKER_RETRY_S
-            elif now - self._worker_started_at < _SUPERVISE_S:
-                # Exited cleanly almost immediately (e.g. another worker holds the mutex).
-                self._worker_retry_at = now + _WORKER_BUSY_RETRY_S
-        if now < self._worker_retry_at:
+    def _ensure_worker(
+        self, cpu_threads: int | None = None, cpu_affinity: str | None = None
+    ) -> None:
+        now = self._clock()
+        self._reap_worker(now)
+        if self._worker is not None or now < self._worker_retry_at:
             return
         if self._job is None:
             self._job = _WorkerJob()
-        self._worker = spawn_worker(self.config_path)
+        threads = cpu_threads if cpu_threads is not None else self.cfg.cpu_threads
+        affinity = cpu_affinity or getattr(self.cfg, "cpu_affinity", "auto")
+        self._worker = self._spawn_worker_fn(
+            self.config_path, cpu_threads=threads, cpu_affinity=affinity
+        )
+        self._worker_threads = threads
         self._worker_started_at = now
+        self._watchdog_since = now
         self._job.assign(self._worker)
-        log.info("audio worker started")
+        log.info("audio worker started (%d threads)", threads)
 
 
-def spawn_worker(config_path: Path) -> subprocess.Popen:
+def spawn_worker(
+    config_path: Path,
+    *,
+    cpu_threads: int | None = None,
+    cpu_affinity: str | None = None,
+) -> subprocess.Popen:
     env = dict(os.environ, HF_HUB_OFFLINE="1", HF_HUB_DISABLE_TELEMETRY="1")
+    if cpu_threads is not None:
+        env["MEMORYLOG_CPU_THREADS"] = str(cpu_threads)
+    if cpu_affinity and cpu_affinity != "auto":
+        env["MEMORYLOG_CPU_AFFINITY"] = cpu_affinity
+    else:
+        env.pop("MEMORYLOG_CPU_AFFINITY", None)
     return subprocess.Popen(
         [sys.executable, "-m", "memorylog", "--config", str(config_path), "audio-worker"],
         stdin=subprocess.DEVNULL,

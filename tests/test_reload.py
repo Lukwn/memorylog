@@ -223,3 +223,161 @@ def test_tray_icons_tooltip_limit_and_menu_structure():
     assert auto_item.checked is False
     tray._on_toggle_autostart()
     assert autostart_on[0] is True and auto_item.checked is True
+
+
+def test_granular_reload_hotswaps_and_restarts_only_changed_subsystems(tmp_path):
+    import sqlite3
+
+    from conftest import T0, FakeGrabber, FakeProbe, fg
+
+    from memorylog.audio.meeting import MeetingDetector
+    from memorylog.collector.daemon import Collector
+    from memorylog.config import AudioConfig
+
+    config = tmp_path / "config.toml"
+    base = DEFAULT_CONFIG_TOML.replace(
+        '# data_dir = "D:/memorylog"', f"data_dir = '{(tmp_path / 'data').as_posix()}'"
+    )
+    config.write_text(base, encoding="utf-8")
+    settings = load_settings(config, create=False)
+    settings.paths.ensure()
+
+    probe = FakeProbe()
+    probe.fg = fg("code.exe", "notes.md", hwnd=1)
+    users = ["msteams_8wekyb3d8bbwe"]
+    tray = FakeTray()
+
+    audio_events: list[str] = []
+    ocr_builds: list[str] = []
+    hotkey_events: list[tuple[str, str]] = []
+
+    class SpyAudio:
+        def __init__(self, threads: int):
+            self.threads = threads
+
+        def start(self):
+            audio_events.append(f"start:{self.threads}")
+
+        def stop(self):
+            audio_events.append(f"stop:{self.threads}")
+
+    class SpyHotkey:
+        def __init__(self, spec, _on_press, _on_err):
+            self.spec = spec
+
+        def start(self):
+            hotkey_events.append(("start", self.spec))
+
+        def stop(self):
+            hotkey_events.append(("stop", self.spec))
+
+    class FakeOcrEngine:
+        def recognize(self, _data):
+            return "texto"
+
+        def close(self):
+            pass
+
+    def build_ocr(s):
+        if not s.ocr.enabled:
+            return None
+        ocr_builds.append(s.ocr.language)
+        return FakeOcrEngine
+
+    def build_audio(s, _c):
+        if not s.audio.enabled:
+            return None
+        return SpyAudio(s.audio.cpu_threads)
+
+    def make_collector(s, store, paused):
+        c = Collector(
+            s,
+            store,
+            probe,
+            FakeGrabber,
+            clock=lambda: T0,
+            ocr_factory=build_ocr(s),
+            paused=paused,
+            meetings=MeetingDetector(
+                AudioConfig(), mic_users=lambda: list(users), window_titles=lambda _: []
+            ),
+        )
+        c._build_audio = build_audio
+        c._build_ocr = build_ocr
+        c.audio = build_audio(s, c)
+        return c
+
+    app = DaemonApp(settings, config, tray, make_collector, hotkey_factory=SpyHotkey)
+    app.start(watch_config=False)
+    collector = app.collector
+    assert collector is not None
+    collector.sample_once(T0)
+    session_id = collector.sessionizer.current_id
+    meeting_id = collector._meeting_id
+    initial_ocr = collector.ocr
+    assert session_id is not None and meeting_id is not None and initial_ocr is not None
+    assert audio_events == ["start:2"]
+    assert hotkey_events == [("start", "ctrl+alt+shift+p")]
+
+    # 1. Hot-swap screenshots & title_patterns -> ZERO restarts, session/meeting stay open
+    updated = base.replace("interval_s = 30\n", "interval_s = 45\n", 1).replace(
+        "title_patterns = [", 'title_patterns = ["(?i)secreto",', 1
+    )
+    write(config, updated)
+    assert app.check_config() is True
+    assert app.collector is collector
+    assert collector.settings.screenshots.interval_s == 45
+    assert collector.matcher.is_excluded("chrome.exe", "Mi Secreto")
+    assert collector.sessionizer.current_id == session_id
+    assert collector._meeting_id == meeting_id
+    assert collector.ocr is initial_ocr
+    assert audio_events == ["start:2"]
+    assert hotkey_events == [("start", "ctrl+alt+shift+p")]
+
+    # 2. Change audio.cpu_threads -> ONLY audio restarts; OCR, hotkey, session, meeting preserved
+    updated = updated.replace("cpu_threads = 2", "cpu_threads = 6", 1)
+    write(config, updated)
+    assert app.check_config() is True
+    assert audio_events == ["start:2", "stop:2", "start:6"]
+    assert collector.ocr is initial_ocr
+    assert collector.sessionizer.current_id == session_id
+    assert collector._meeting_id == meeting_id
+    assert hotkey_events == [("start", "ctrl+alt+shift+p")]
+
+    # 3. Disable OCR -> ONLY OCR stops; audio & hotkey untouched
+    updated = updated.replace("[ocr]\nenabled = true", "[ocr]\nenabled = false", 1)
+    write(config, updated)
+    assert app.check_config() is True
+    assert collector.ocr is None
+    assert audio_events == ["start:2", "stop:2", "start:6"]
+    assert hotkey_events == [("start", "ctrl+alt+shift+p")]
+
+    # 4. Re-enable OCR -> ONLY OCR restarts
+    updated = updated.replace("[ocr]\nenabled = false", "[ocr]\nenabled = true", 1)
+    write(config, updated)
+    assert app.check_config() is True
+    assert collector.ocr is not None and collector.ocr is not initial_ocr
+    assert len(ocr_builds) == 2
+
+    # 5. Change hotkey -> ONLY hotkey restarts
+    updated = updated.replace('pause = "ctrl+alt+shift+p"', 'pause = "ctrl+alt+shift+o"', 1)
+    write(config, updated)
+    assert app.check_config() is True
+    assert hotkey_events == [
+        ("start", "ctrl+alt+shift+p"),
+        ("stop", "ctrl+alt+shift+p"),
+        ("start", "ctrl+alt+shift+o"),
+    ]
+
+    # 6. Exclude active meeting process -> restarts audio and immediately closes active meeting
+    updated = updated.replace("processes = [", 'processes = ["ms-teams.exe",', 1)
+    write(config, updated)
+    assert app.check_config() is True
+    assert audio_events == ["start:2", "stop:2", "start:6", "stop:6", "start:6"]
+    assert collector._meeting_id is None
+    conn = sqlite3.connect(app.store.db_path)
+    assert conn.execute("SELECT closed FROM meetings WHERE id = ?", (meeting_id,)).fetchone() == (
+        1,
+    )
+    conn.close()
+    app.stop()

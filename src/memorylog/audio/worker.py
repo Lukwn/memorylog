@@ -327,3 +327,8 @@ def set_low_priority() -> None:
         psutil.Process().nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
     except Exception:
         pass
+    affinity = os.environ.get("MEMORYLOG_CPU_AFFINITY")
+    if affinity and affinity != "auto":
+        from memorylog.audio.power import apply_cpu_affinity
+
+        apply_cpu_affinity(affinity)

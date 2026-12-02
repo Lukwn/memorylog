@@ -13,6 +13,7 @@ import numpy as np
 
 from memorylog.audio.attribution import Attribution, PeakSampler
 from memorylog.audio.chunker import Chunk, Chunker
+from memorylog.audio.echo import SystemAudioBuffer, is_acoustic_echo
 from memorylog.audio.resample import Resampler, to_mono
 from memorylog.audio.spool import ChunkMeta, Spool, make_key
 from memorylog.config import AudioConfig
@@ -162,6 +163,7 @@ class AudioPipeline:
         clock: Callable[[], int] = now_ms,
         store_process: bool = True,
         flush_on_release: Callable[[], bool] | None = None,
+        echo_buffer: SystemAudioBuffer | None = None,
     ) -> None:
         self.kind = kind
         self._cfg = cfg
@@ -174,6 +176,7 @@ class AudioPipeline:
         self._clock = clock
         self._store_process = store_process
         self._flush_on_release = flush_on_release
+        self._echo_buffer = echo_buffer
         self._source: AudioSource | None = None
         self._sampler: PeakSampler | None = None
         self._resampler: Resampler | None = None
@@ -183,6 +186,7 @@ class AudioPipeline:
         self.chunker = self._new_chunker()
         self.written = 0
         self.dropped_excluded = 0
+        self.dropped_echo = 0
 
     def _new_chunker(self) -> Chunker:
         c = self._cfg
@@ -241,6 +245,8 @@ class AudioPipeline:
             if chunk is not None:
                 self._emit(chunk)
         self.chunker.reset()
+        if self.kind == "system" and self._echo_buffer is not None:
+            self._echo_buffer.clear()
         self._close_source()
 
     def close(self) -> None:
@@ -275,7 +281,10 @@ class AudioPipeline:
             return
         if items:
             for mono, ts in items:
-                for chunk in self.chunker.feed(self._resampler.process(mono), ts):
+                resampled = self._resampler.process(mono)
+                if self.kind == "system" and self._echo_buffer is not None:
+                    self._echo_buffer.push(resampled, ts)
+                for chunk in self.chunker.feed(resampled, ts):
                     self._emit(chunk)
         elif now - self.chunker.last_loud_ts > self._cfg.silence_gap_s * 1000:
             # WASAPI loopback delivers no packets when nothing plays: close the chunk here.
@@ -302,6 +311,17 @@ class AudioPipeline:
             log.debug("attribution sample failed: %s", describe_error(exc))
 
     def _emit(self, chunk: Chunk) -> None:
+        if (
+            self.kind == "mic"
+            and self._echo_buffer is not None
+            and getattr(self._cfg, "echo_prefilter", True)
+        ):
+            pre_pad_ms = 150
+            sys_ref = self._echo_buffer.slice(chunk.start_ts - pre_pad_ms, chunk.end_ts)
+            if is_acoustic_echo(chunk.samples, sys_ref, pre_pad_ms=float(pre_pad_ms)):
+                self.dropped_echo += 1
+                log.info("mic audio chunk dropped: acoustic echo of system audio")
+                return
         process, excluded = None, False
         if self._attribution is not None:
             process, excluded = self._attribution.resolve(chunk.start_ts, chunk.end_ts)

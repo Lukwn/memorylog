@@ -64,23 +64,22 @@ class Collector:
         self.store = store
         self.probe = probe
         self.clock = clock
+        self._ocr_factory = ocr_factory
         self.ocr = (
             OcrWorker(store, settings.paths.root, settings.ocr, ocr_factory)
             if ocr_factory is not None and settings.ocr.enabled
             else None
         )
         self.matcher = ExclusionMatcher(settings.exclusions)
-        heartbeat_ms = int(settings.collector.heartbeat_s * 1000)
-        max_gap_ms = max(
-            60_000,
-            int(settings.collector.sample_interval_s * 1000 * 30),
-            heartbeat_ms * 6,
-        )
+        heartbeat_ms, max_gap_ms = self._session_timings(settings)
         self.sessionizer = Sessionizer(store, heartbeat_ms, max_gap_ms=max_gap_ms)
         self.stop_event = threading.Event()
         self.on_pause_changed: Callable[[], None] | None = None
         self.on_meeting_changed: Callable[[bool], None] | None = None
         self.on_notify: Callable[[str], None] | None = None
+        self._build_audio: Callable[[Settings, Collector], object | None] | None = None
+        self._build_ocr: Callable[[Settings], Callable[[], OcrEngine] | None] | None = None
+        self._build_meetings: Callable[[Settings], object] | None = None
         self._grabber_factory = grabber_factory
         self._grabber: ScreenGrabber | None = None
         self._writer: ScreenshotWriter | None = None
@@ -89,7 +88,10 @@ class Collector:
         self._pause_timer: threading.Timer | None = None
         self._pause_until: int | None = None
         self._meeting_active = False
+        self._running = False
         self._threads: list[threading.Thread] = []
+        self._ocr_thread: threading.Thread | None = None
+        self._ocr_stop = threading.Event()
         self._last_retention = 0
         self._last_export = 0
         self._last_export_day: date | None = None
@@ -98,6 +100,92 @@ class Collector:
         self._capture_due: int | None = None
         self._last_capture = 0
         self.audio = None  # AudioService, attached by run_daemon
+
+    @staticmethod
+    def _session_timings(settings: Settings) -> tuple[int, int]:
+        heartbeat_ms = int(settings.collector.heartbeat_s * 1000)
+        max_gap_ms = max(
+            60_000,
+            int(settings.collector.sample_interval_s * 1000 * 30),
+            heartbeat_ms * 6,
+        )
+        return heartbeat_ms, max_gap_ms
+
+    def apply_settings(
+        self,
+        new: Settings,
+        *,
+        restart_audio: bool = False,
+        restart_ocr: bool = False,
+    ) -> None:
+        """Apply updated settings in place, restarting only the subsystems that need it."""
+        with self._lock:
+            old = self.settings
+            self.settings = new
+            self.matcher = ExclusionMatcher(new.exclusions)
+            heartbeat_ms, max_gap_ms = self._session_timings(new)
+            self.sessionizer.update_config(heartbeat_ms, max_gap_ms)
+            if not new.screenshots.on_window_change:
+                self._capture_due = None
+                self._window_key = None
+            if self._writer is not None:
+                self._writer.update_config(new.screenshots)
+            if restart_audio:
+                self.mic_gated = (
+                    new.audio.enabled and new.audio.capture_mic and new.audio.mic_mode == "meetings"
+                )
+                meeting_fields_changed = (
+                    new.audio.meeting_apps != old.audio.meeting_apps
+                    or new.audio.meeting_browsers != old.audio.meeting_browsers
+                    or new.audio.meeting_title_patterns != old.audio.meeting_title_patterns
+                    or new.audio.meeting_grace_s != old.audio.meeting_grace_s
+                )
+                if meeting_fields_changed and self._build_meetings is not None:
+                    self.meetings = self._build_meetings(new)
+            if self._meeting_id is not None and self.meetings is not None:
+                self._record_meeting(self.clock())
+            running = self._running
+            old_audio = self.audio if restart_audio else None
+
+        if restart_audio:
+            if old_audio is not None:
+                try:
+                    old_audio.stop()
+                except Exception as exc:
+                    log.warning("audio service stop failed: %s", describe_error(exc))
+            if self._build_audio is not None:
+                new_audio = self._build_audio(new, self)
+                self.audio = new_audio
+                if running and new_audio is not None:
+                    try:
+                        new_audio.start()
+                    except Exception as exc:
+                        log.error("audio service failed to start: %s", describe_error(exc))
+            elif not new.audio.enabled:
+                self.audio = None
+
+        if restart_ocr:
+            self._stop_ocr_thread()
+            if self._build_ocr is not None:
+                ocr_factory = self._build_ocr(new)
+            else:
+                ocr_factory = self._ocr_factory if new.ocr.enabled else None
+            new_ocr = (
+                OcrWorker(self.store, new.paths.root, new.ocr, ocr_factory)
+                if ocr_factory is not None and new.ocr.enabled
+                else None
+            )
+            with self._lock:
+                self.ocr = new_ocr
+                if self._writer is not None:
+                    self._writer.update_config(
+                        new.screenshots,
+                        ocr_pending=new_ocr is not None,
+                        on_saved=new_ocr.submit if new_ocr is not None else None,
+                        update_ocr=True,
+                    )
+            if running and new_ocr is not None:
+                self._start_ocr_thread(initial_delay_s=0)
 
     # -- pause -------------------------------------------------------------
 
@@ -391,6 +479,13 @@ class Collector:
                     (".wav",),
                 )
                 log.info("retention: %d raw audio files removed", removed)
+            ocr_days = getattr(self.settings.retention, "ocr_text_days", 0)
+            if ocr_days > 0:
+                try:
+                    pruned = retention.purge_ocr_text(self.store, ocr_days, now)
+                    log.info("ocr retention: %d texts pruned", pruned)
+                except Exception as exc:
+                    log.warning("ocr retention failed: %s", describe_error(exc))
             optimize = getattr(self.store, "optimize", None)
             if callable(optimize):
                 try:
@@ -448,7 +543,12 @@ class Collector:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def _loop(self, fn: Callable[[], object], interval_s: float, initial_delay_s: float) -> None:
+    def _loop(
+        self,
+        fn: Callable[[], object],
+        interval_s: float | Callable[[], float],
+        initial_delay_s: float,
+    ) -> None:
         if self.stop_event.wait(initial_delay_s):
             return
         while not self.stop_event.is_set():
@@ -456,31 +556,56 @@ class Collector:
                 fn()
             except Exception as exc:
                 log.error("%s failed: %s", getattr(fn, "__name__", "task"), describe_error(exc))
-            self.stop_event.wait(interval_s)
+            wait_s = interval_s() if callable(interval_s) else interval_s
+            self.stop_event.wait(wait_s)
 
-    def _ocr_loop(self) -> None:
-        assert self.ocr is not None
+    def _ocr_loop(self, ocr: OcrWorker, stop: threading.Event, initial_delay_s: float) -> None:
         try:
             # Wait briefly on startup unless a new screenshot arrives immediately.
-            self.ocr.wait(15)
-            while not self.stop_event.is_set():
+            if initial_delay_s > 0:
+                ocr.wait(initial_delay_s)
+            while not self.stop_event.is_set() and not stop.is_set():
                 try:
-                    self.ocr.run_once()
+                    ocr.run_once()
                 except Exception as exc:
                     log.error("ocr_once failed: %s", describe_error(exc))
-                if self.stop_event.is_set():
+                if self.stop_event.is_set() or stop.is_set():
                     break
-                self.ocr.wait(_OCR_TICK_S)
+                ocr.wait(_OCR_TICK_S)
         finally:
+            ocr.close()
+
+    def _start_ocr_thread(self, initial_delay_s: float = 0.0) -> None:
+        if self.ocr is None:
+            return
+        self._ocr_stop = threading.Event()
+        t = threading.Thread(
+            target=self._ocr_loop,
+            args=(self.ocr, self._ocr_stop, initial_delay_s),
+            name="ocr",
+            daemon=True,
+        )
+        t.start()
+        self._ocr_thread = t
+
+    def _stop_ocr_thread(self, timeout: float = 3.0) -> None:
+        self._ocr_stop.set()
+        if self.ocr is not None:
+            self.ocr.wake()
+        t = self._ocr_thread
+        self._ocr_thread = None
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
+        if self.ocr is not None:
             self.ocr.close()
 
     def start(self) -> None:
         closed = self.store.close_dangling()
         if closed:
             log.info("closed %d sessions left open by a previous run", closed)
-        c = self.settings
-        specs = [
-            ("sampler", self.sample_once, c.collector.sample_interval_s, 0),
+        self._running = True
+        specs: list[tuple[str, Callable[[], object], float | Callable[[], float], float]] = [
+            ("sampler", self.sample_once, lambda: self.settings.collector.sample_interval_s, 0),
             ("screenshots", self.screenshot_tick, _SCREENSHOT_TICK_S, 5),
             ("maintenance", self.maintenance_once, _MAINTENANCE_TICK_S, 10),
         ]
@@ -491,9 +616,7 @@ class Collector:
             t.start()
             self._threads.append(t)
         if self.ocr is not None:
-            t = threading.Thread(target=self._ocr_loop, name="ocr", daemon=True)
-            t.start()
-            self._threads.append(t)
+            self._start_ocr_thread(initial_delay_s=15)
         if self.audio is not None:
             try:
                 self.audio.start()
@@ -502,7 +625,9 @@ class Collector:
         log.info("collector started")
 
     def stop(self) -> None:
+        self._running = False
         self._cancel_pause_timer()
+        self._ocr_stop.set()
         self.stop_event.set()
         if self.ocr is not None:
             self.ocr.wake()
@@ -519,8 +644,12 @@ class Collector:
                 self._meeting_id = None
         self._set_meeting_active(False)
         deadline = time.monotonic() + 3.0
-        for t in self._threads:
-            if t.name != "sampler" and t.is_alive():
+        to_join = [t for t in self._threads if t.name != "sampler"]
+        if self._ocr_thread is not None:
+            to_join.append(self._ocr_thread)
+            self._ocr_thread = None
+        for t in to_join:
+            if t.is_alive():
                 t.join(timeout=max(0.1, deadline - time.monotonic()))
         if self.ocr is not None:
             self.ocr.close()
@@ -550,6 +679,7 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
     from memorylog.collector.app import DaemonApp, build_collector_factory
     from memorylog.collector.hotkey import HotkeyListener
     from memorylog.collector.probe import enable_dpi_awareness
+    from memorylog.collector.resources import ResourceSampler
     from memorylog.collector.tray import Tray
     from memorylog.logging_setup import setup_logging
     from memorylog.ui.launcher import open_ui
@@ -597,6 +727,7 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
         tray,
         build_collector_factory(config_path, tray),
         hotkey_factory=HotkeyListener,
+        resource_sampler=ResourceSampler(),
     )
 
     shutdown_done = threading.Event()

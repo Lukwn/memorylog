@@ -109,6 +109,11 @@ class Sessionizer:
         self._last_flush = boundary
         self._last_sample = now
 
+    def update_config(self, heartbeat_ms: int, max_gap_ms: int | None = DEFAULT_MAX_GAP_MS) -> None:
+        """Apply updated timing thresholds without closing the current session."""
+        self._heartbeat_ms = heartbeat_ms
+        self._max_gap_ms = max_gap_ms
+
     def close(self, now: int) -> None:
         if self.current_id is not None:
             self._store.close_session(self.current_id, now)
