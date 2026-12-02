@@ -147,3 +147,36 @@ def test_run_capture_opens_mic_only_while_allowed(tmp_path):
     assert system.opened and not mic.opened  # system audio keeps flowing
     stop.set()
     t.join(5)
+
+
+def test_browser_meeting_latches_across_tab_switches():
+    d, state = detector(
+        ["chrome.exe"], titles=["Meet - abc-defg-hij - Google Chrome"], meeting_grace_s=20
+    )
+    assert d.update(T0).active
+    # User switches to another tab in the same browser window; Chrome still holds the mic.
+    state["titles"] = ["Jira Board - Google Chrome"]
+    assert d.update(T0 + 5_000).active
+    assert d.update(T0 + 60_000).active  # well beyond 20 s grace: stayed latched!
+    # Call ends -> browser releases the mic -> latch clears and grace expires.
+    state["users"] = []
+    assert d.update(T0 + 70_000).active  # inside 20 s grace
+    # New non-meeting mic use in Chrome after releasing does NOT re-latch.
+    state["users"] = ["chrome.exe"]
+    assert d.detect() is None
+    assert d.update(T0 + 95_000).active is False
+
+
+def test_filter_alive_users_drops_crashed_ghost_apps():
+    from memorylog.audio.meeting import filter_alive_users
+
+    live_names = {"chrome.exe", "ms-teams.exe"}
+    live_exes = {
+        r"c:\program files\google\chrome\application\chrome.exe",
+        r"c:\program files\windowsapps\msteams_24295.605_x64__8wekyb3d8bbwe\ms-teams.exe",
+    }
+    users = ["zoom.exe", "chrome.exe", "msteams_8wekyb3d8bbwe", "microsoft.skypeapp_kzf8qxf38zg5c"]
+    assert filter_alive_users(users, live_names, live_exes) == [
+        "chrome.exe",
+        "msteams_8wekyb3d8bbwe",
+    ]

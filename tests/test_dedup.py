@@ -62,3 +62,6 @@ def test_pick_monitor():
     rects = [Rect(0, 0, 1920, 1080), Rect(1920, 147, 1920, 1080)]
     assert pick_monitor(rects, Rect(1920, 147, 1920, 1080)) == 2
     assert pick_monitor(rects, None) == 1
+    assert pick_monitor([], Rect(0, 0, 1920, 1080)) == 0
+    # Slightly shifted rect (e.g. mixed DPI) falls back to largest intersection
+    assert pick_monitor(rects, Rect(1930, 150, 1900, 1060)) == 2

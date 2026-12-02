@@ -11,7 +11,9 @@ from memorylog.logging_setup import describe_error
 
 log = logging.getLogger(__name__)
 
-PEAK_THRESHOLD = 0.01
+# Aligned below AudioConfig.silence_rms (0.003) so quiet excluded/attributed
+# apps are still detected accurately.
+PEAK_THRESHOLD = 0.002
 _HISTORY = 900  # ~15 minutes at one sample per second
 
 

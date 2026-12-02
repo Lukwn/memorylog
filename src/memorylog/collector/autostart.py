@@ -13,7 +13,8 @@ DESCRIPTION = "memorylog: registro local de actividad"
 
 
 def _programs_dir() -> Path:
-    return Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs"
+    base = os.environ.get("APPDATA") or str(Path.home() / "AppData/Roaming")
+    return Path(base) / "Microsoft/Windows/Start Menu/Programs"
 
 
 def startup_dir() -> Path:

@@ -1,9 +1,13 @@
 import anyio
+import numpy as np
 from conftest import MIN, T0
 
+from memorylog.audio.spool import ChunkMeta, Spool
+from memorylog.cli import _parser
 from memorylog.config import Settings, TimelineConfig
 from memorylog.mcp_server import NO_DATA, Tools, _fts_query, build_server
 from memorylog.models import Activity
+from memorylog.timeutil import iso, now_ms
 
 
 def seed(store):
@@ -115,17 +119,191 @@ def test_missing_database(tmp_path):
     assert not (tmp_path / "none.db").exists()
 
 
+EXPECTED_TOOLS = [
+    "get_audio_transcript",
+    "get_context",
+    "get_meeting_transcript",
+    "get_meetings",
+    "get_pending",
+    "get_screen_text",
+    "get_screenshot_ocr",
+    "get_stats",
+    "get_status",
+    "get_timeline",
+    "mark_processed",
+    "search",
+]
+
+
+def test_server_registers_tools_sync(settings: Settings):
+    server = build_server(settings, cursor="antigravity")
+    names = sorted(t.name for t in server._tool_manager.list_tools())
+    assert names == EXPECTED_TOOLS
+
+
 def test_server_registers_tools(settings: Settings):
     server = build_server(settings)
 
     async def names():
         return sorted(t.name for t in await server.list_tools())
 
-    assert anyio.run(names) == [
-        "get_audio_transcript",
-        "get_pending",
-        "get_screen_text",
-        "get_timeline",
-        "mark_processed",
-        "search",
-    ]
+    assert anyio.run(names) == EXPECTED_TOOLS
+
+
+def test_get_meetings_and_meeting_transcript(store, tmp_path):
+    m1 = store.open_meeting(T0, "Teams")
+    store.touch_meeting(m1, T0 + 20 * MIN, closed=True)
+    m2 = store.open_meeting(T0 + 30 * MIN, "Zoom")
+    store.touch_meeting(m2, T0 + 40 * MIN, closed=False)
+    store.add_audio_segments(
+        "k1",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [
+            (T0 + 1 * MIN, T0 + 2 * MIN, "Arrancamos la reunión semanal.", 0.9),
+            (T0 + 5 * MIN, T0 + 6 * MIN, "Revisamos el despliegue de la v5.", 0.9),
+        ],
+    )
+    t = tools_for(store)
+    listing = t.get_meetings("2026-09-30")
+    assert "2 reuniones · duración total 30m" in listing
+    assert f"#{m1} 2026-09-30 09:00–09:20 (20m) 📞 Teams" in listing
+    assert "2 segmentos" in listing and "Arrancamos la reunión semanal." in listing
+    assert (
+        f"#{m2} 2026-09-30 09:30–09:40 (10m) 📞 Zoom (en curso) · sin audio transcrito" in listing
+    )
+
+    tr = t.get_meeting_transcript(m1)
+    assert f"Reunión #{m1}" in tr
+    assert "Arrancamos la reunión semanal." in tr
+    assert "Revisamos el despliegue de la v5." in tr
+    assert "Sin audio transcrito" in t.get_meeting_transcript(m2)
+    assert "No existe la reunión #999" in t.get_meeting_transcript(999)
+
+
+def test_get_context_and_get_screenshot_ocr(store):
+    sid = store.open_session(T0, Activity("active", "code.exe", None, "queries.py - memorylog"))
+    store.close_session(sid, T0 + 15 * MIN)
+    m = store.open_meeting(T0 + 2 * MIN, "Teams")
+    store.touch_meeting(m, T0 + 12 * MIN, closed=True)
+    store.add_audio_segments(
+        "k",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [(T0 + 5 * MIN, T0 + 6 * MIN, "Revisar el índice SQL", 0.9)],
+    )
+    long_ocr = "Línea de error: " + ("detalle " * 120)
+    sh1 = store.add_screenshot(T0 + 4 * MIN, 1, "a.jpg", "0" * 16, sid, ocr_pending=True)
+    store.set_ocr_result(sh1, "done", long_ocr)
+    sh2 = store.add_screenshot(T0 + 5 * MIN, 1, "b.jpg", "0" * 16, sid, ocr_pending=True)
+    store.set_ocr_result(sh2, "same")
+    sh3 = store.add_screenshot(T0 + 6 * MIN, 1, "c.jpg", "0" * 16, sid, ocr_pending=True)
+
+    t = tools_for(store)
+    ctx = t.get_context(iso(T0 + 5 * MIN), minutes=3)
+    assert "Reuniones:" in ctx and "Teams" in ctx
+    assert "Ventanas:" in ctx and "code.exe" in ctx
+    assert "Audio:" in ctx and "Revisar el índice SQL" in ctx
+    assert f"#{sh1}" in ctx and "get_screenshot_ocr" in ctx
+    assert "no válida" in t.get_context("not-a-date")
+
+    # Full untruncated OCR via get_screenshot_ocr
+    full = t.get_screenshot_ocr(sh1)
+    assert long_ocr in full and f"Captura #{sh1}" in full
+    same = t.get_screenshot_ocr(sh2)
+    assert "Igual que la captura anterior" in same and long_ocr in same
+    assert "pendiente" in t.get_screenshot_ocr(sh3)
+    assert "No existe la captura #999" in t.get_screenshot_ocr(999)
+
+
+def test_get_stats_by_app_day_and_hour(store):
+    s1 = store.open_session(T0, Activity("active", "Code.exe", None, "a.py"))
+    store.close_session(s1, T0 + 40 * MIN)
+    s2 = store.open_session(T0 + 40 * MIN, Activity("active", "code.exe", None, "b.py"))
+    store.close_session(s2, T0 + 50 * MIN)
+    s3 = store.open_session(T0 + 50 * MIN, Activity("active", "chrome.exe", None, "docs"))
+    store.close_session(s3, T0 + 70 * MIN)
+    m = store.open_meeting(T0 + 50 * MIN, "Teams")
+    store.touch_meeting(m, T0 + 65 * MIN, closed=True)
+    store.add_audio_segments(
+        "k", "system", "ms-teams.exe", "es", [(T0 + 51 * MIN, T0 + 56 * MIN, "charla", 0.9)]
+    )
+
+    t = tools_for(store)
+    by_app = t.get_stats("2026-09-30", group_by="app")
+    assert "Por aplicación:" in by_app
+    assert "Code.exe: 50m (71%)" in by_app
+    assert "chrome.exe: 20m (29%)" in by_app
+    assert "1 reunión (15m)" in by_app
+
+    by_day = t.get_stats("2026-09-30", group_by="day")
+    assert "Por día:" in by_day and "2026-09-30 (09:00–10:10)" in by_day
+
+    by_hour = t.get_stats("2026-09-30", group_by="hour")
+    assert "Por hora" in by_hour and "09:00–10:00" in by_hour and "10:00–11:00" in by_hour
+    assert "Agrupación no válida" in t.get_stats("2026-09-30", group_by="month")
+
+
+def test_get_status_and_spool_backlog_notice(store, tmp_path):
+    now = now_ms()
+    sid = store.open_session(now - 5_000, Activity("active", "code.exe", None, "main.py"))
+    store.touch_session(sid, now)
+    m = store.open_meeting(now - 30_000, "Teams")
+    store.touch_meeting(m, now, closed=False)
+    sh = store.add_screenshot(now - 2_000, 1, "x.jpg", "0" * 16, sid, ocr_pending=True)
+    store.set_ocr_result(sh, "done", "hola")
+
+    spool_dir = tmp_path / "audio_spool"
+    spool = Spool(spool_dir)
+    spool.write_chunk(
+        ChunkMeta(
+            key="chunk1",
+            start_ts=now - 10_000,
+            end_ts=now,
+            source="system",
+            source_process="ms-teams.exe",
+        ),
+        np.zeros(16000 * 10, dtype=np.float32),
+    )
+
+    t = Tools(
+        db_path=store.db_path, cfg=TimelineConfig(), cursor="antigravity", spool_dir=spool_dir
+    )
+    status = t.get_status()
+    assert "Colector: en marcha (activo)" in status
+    assert f"Reunión en curso: #{m} Teams" in status
+    assert "Cola de audio: 1 trozo pendientes (10s)" in status
+    assert "cursor 'antigravity'" in status
+
+    transcript = t.get_audio_transcript("2026-09-30")
+    assert "Sin audio transcrito" in transcript
+    assert "Aviso: hay 1 trozo de audio (10s) pendientes de transcribir" in transcript
+
+
+def test_batched_search_mixed_kinds(store):
+    s = store.open_session(T0, Activity("active", "code.exe", None, "despliegue aurora"))
+    store.close_session(s, T0 + 5 * MIN)
+    store.add_audio_segments(
+        "k", "system", "ms-teams.exe", "es", [(T0 + 2 * MIN, T0 + 3 * MIN, "proyecto aurora", 0.9)]
+    )
+    sh = store.add_screenshot(T0 + 4 * MIN, 1, "a.jpg", "0" * 16, s, ocr_pending=True)
+    store.set_ocr_result(sh, "done", "panel aurora operativo")
+
+    text = tools_for(store).search("aurora")
+    assert "🪟 code.exe" in text
+    assert "♪ ms-teams.exe" in text
+    assert "🖼 code.exe" in text
+
+
+def test_cli_parser_new_options():
+    p = _parser()
+    mcp_args = p.parse_args(["mcp", "--cursor", "antigravity"])
+    assert mcp_args.cursor == "antigravity"
+    bench_args = p.parse_args(
+        ["audio", "benchmark", "clip.wav", "--model", "large-v3-turbo", "--threads", "6"]
+    )
+    assert bench_args.model == "large-v3-turbo" and bench_args.threads == 6
+    tl_args = p.parse_args(["timeline", "2026-09-30", "--all", "--after", "2026-09-30T10:00"])
+    assert tl_args.all is True and tl_args.after == "2026-09-30T10:00"

@@ -85,3 +85,35 @@ def test_classify_priorities():
     assert classify(**{**base, "fg": None}) is None
     ok = classify(**{**base, "fg": fg("code.exe", "x")})
     assert ok == Activity("active", "code.exe", "C:/code.exe", "x")
+
+
+def test_sleep_gap_closes_previous_session_at_last_sample(store):
+    s = Sessionizer(store, heartbeat_ms=10_000, max_gap_ms=60_000)
+    s.observe(active("code.exe", "a.py"), T0)
+    s.observe(active("code.exe", "a.py"), T0 + 2000)
+    wake = T0 + 2 * 60 * MIN  # 2 hours later (laptop sleep)
+    s.observe(Activity.blank("locked"), wake)
+    s.close(wake + 10_000)
+    work, locked = sessions(store)
+    assert work.process_name == "code.exe" and work.end_ts == T0 + 2000 and work.closed
+    assert locked.state == "locked" and locked.start_ts == wake
+
+
+def test_sleep_gap_same_window_opens_fresh_session(store):
+    s = Sessionizer(store, heartbeat_ms=10_000, max_gap_ms=60_000)
+    s.observe(active("code.exe", "a.py"), T0)
+    s.observe(active("code.exe", "a.py"), T0 + 2000)
+    wake = T0 + 60 * MIN  # 1 hour later, wakes straight to same window
+    s.observe(active("code.exe", "a.py"), wake)
+    s.close(wake + 10_000)
+    first, second = sessions(store)
+    assert first.end_ts == T0 + 2000 and first.closed
+    assert second.start_ts == wake and second.end_ts == wake + 10_000
+
+
+def test_sleep_gap_with_none_activity_still_closes_prior(store):
+    s = Sessionizer(store, heartbeat_ms=10_000, max_gap_ms=60_000)
+    s.observe(active("code.exe", "a.py"), T0)
+    s.observe(None, T0 + 10 * MIN)
+    (row,) = sessions(store)
+    assert row.closed and row.end_ts == T0

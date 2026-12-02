@@ -96,6 +96,7 @@ class Reader:
         self._conn = connect(db_path, readonly=True)
         # The daemon migrates the schema; until it runs, older databases lack columns.
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        self.schema_version = version
         self._has_audio = version >= 2
         self._has_ocr = version >= 3
         self._has_meetings = version >= 4
@@ -140,6 +141,29 @@ class Reader:
             for r in rows
         ]
 
+    def meeting(self, meeting_id: int) -> MeetingRow | None:
+        if not self._has_meetings:
+            return None
+        r = self._conn.execute(
+            "SELECT id, start_ts, end_ts, app, closed FROM meetings WHERE id = ?",
+            (meeting_id,),
+        ).fetchone()
+        if r is None:
+            return None
+        return MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
+
+    def open_meetings(self) -> list[MeetingRow]:
+        if not self._has_meetings:
+            return []
+        rows = self._conn.execute(
+            "SELECT id, start_ts, end_ts, app, closed FROM meetings"
+            " WHERE closed = 0 ORDER BY start_ts"
+        ).fetchall()
+        return [
+            MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
+            for r in rows
+        ]
+
     def audio_between(self, start_ts: int, end_ts: int) -> list[AudioSegmentRow]:
         if not self._has_audio:
             return []
@@ -151,12 +175,16 @@ class Reader:
         return [_audio_row(r) for r in rows]
 
     def pending_audio(self, after_id: int, after_ts: int, limit: int) -> list[AudioSegmentRow]:
-        """Audio segments not yet processed (by id: transcription lags behind capture)."""
+        """Audio segments not yet processed (by id: transcription lags behind capture).
+
+        Ordered by (end_ts, id) so cursor/pagination cutoffs by `end_ts` never skip
+        overlapping segments (e.g. mic + system tracks) across page boundaries.
+        """
         if not self._has_audio:
             return []
         rows = self._conn.execute(
             f"SELECT {_AUDIO_COLS} FROM audio_segments"
-            " WHERE id > ? AND end_ts > ? ORDER BY start_ts, id LIMIT ?",
+            " WHERE id > ? AND end_ts > ? ORDER BY end_ts, id LIMIT ?",
             (after_id, after_ts, limit),
         ).fetchall()
         return [_audio_row(r) for r in rows]
@@ -202,7 +230,8 @@ class Reader:
     def screenshot_at(self, ts: int, max_age_ms: int = 120_000) -> ScreenshotRow | None:
         """Latest screenshot taken at or before ts (within max_age_ms)."""
         r = self._conn.execute(
-            "SELECT id FROM screenshots WHERE ts <= ? AND ts >= ? ORDER BY ts DESC, id DESC",
+            "SELECT id FROM screenshots WHERE ts <= ? AND ts >= ?"
+            " ORDER BY ts DESC, id DESC LIMIT 1",
             (ts, ts - max_age_ms),
         ).fetchone()
         return self.screenshot(r["id"]) if r else None
@@ -300,24 +329,50 @@ class Reader:
             params.append(end_ts)
         sql += " ORDER BY f.ts DESC LIMIT ?"
         params.append(limit)
+        rows = self._conn.execute(sql, params).fetchall()
+        title_ids = [r["ref_id"] for r in rows if r["kind"] == "title"]
+        audio_ids = [r["ref_id"] for r in rows if r["kind"] == "audio"] if self._has_audio else []
+        ocr_ids = [r["ref_id"] for r in rows if r["kind"] == "ocr"]
+
+        sessions_by_id: dict[int, SessionRow] = {}
+        if title_ids:
+            ph = ",".join("?" * len(title_ids))
+            for s in self._conn.execute(
+                f"SELECT {_SESSION_COLS} FROM window_sessions WHERE id IN ({ph})", title_ids
+            ).fetchall():
+                sessions_by_id[s["id"]] = _row(s)
+
+        audio_by_id: dict[int, AudioSegmentRow] = {}
+        if audio_ids:
+            ph = ",".join("?" * len(audio_ids))
+            for a in self._conn.execute(
+                f"SELECT {_AUDIO_COLS} FROM audio_segments WHERE id IN ({ph})", audio_ids
+            ).fetchall():
+                audio_by_id[a["id"]] = _audio_row(a)
+
+        shots_by_id: dict[int, ScreenshotRow] = {}
+        if ocr_ids:
+            state = "s.ocr_state" if self._has_ocr else "'none'"
+            ph = ",".join("?" * len(ocr_ids))
+            for sh in self._conn.execute(
+                f"SELECT s.id, s.ts, s.monitor, s.file_path, {state} AS ocr_state, s.ocr_text,"
+                " w.process_name, w.window_title"
+                " FROM screenshots s LEFT JOIN window_sessions w ON w.id = s.window_session_id"
+                f" WHERE s.id IN ({ph})",
+                ocr_ids,
+            ).fetchall():
+                shots_by_id[sh["id"]] = _shot_row(sh)
+
         hits = []
-        for r in self._conn.execute(sql, params).fetchall():
-            session = audio = shot = None
-            if r["kind"] == "title":
-                s = self._conn.execute(
-                    f"SELECT {_SESSION_COLS} FROM window_sessions WHERE id = ?", (r["ref_id"],)
-                ).fetchone()
-                session = _row(s) if s else None
-            elif r["kind"] == "audio":
-                a = self._conn.execute(
-                    f"SELECT {_AUDIO_COLS} FROM audio_segments WHERE id = ?", (r["ref_id"],)
-                ).fetchone()
-                audio = _audio_row(a) if a else None
-            elif r["kind"] == "ocr":
-                shot = self.screenshot(r["ref_id"])
+        for r in rows:
+            kind = r["kind"]
+            ref_id = r["ref_id"]
+            session = sessions_by_id.get(ref_id) if kind == "title" else None
+            audio = audio_by_id.get(ref_id) if kind == "audio" else None
+            shot = shots_by_id.get(ref_id) if kind == "ocr" else None
             hits.append(
                 SearchHit(
-                    kind=r["kind"],
+                    kind=kind,
                     ts=r["ts"],
                     session=session,
                     audio=audio,

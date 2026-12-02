@@ -69,6 +69,14 @@ class RetentionConfig(_Section):
 class HotkeyConfig(_Section):
     pause: str = "ctrl+alt+shift+p"
 
+    @field_validator("pause")
+    @classmethod
+    def _valid_hotkey(cls, v: str) -> str:
+        from memorylog.collector.hotkey import parse_hotkey
+
+        parse_hotkey(v)
+        return v
+
 
 class ExportConfig(_Section):
     enabled: bool = True
@@ -259,9 +267,9 @@ capture_system = true      # audio que suena en el equipo (loopback)
 capture_mic = false        # micrófono
 model = "small"            # tiny, base, small, medium, large-v3-turbo... (descárgalo con
                            # `memorylog audio download-model`)
-device = "cpu"             # "cpu" o "cuda"
-compute_type = "int8"      # en GPUs antiguas (p. ej. MX130) solo funciona "float32"
-cpu_threads = 2            # 2 = ~25 % de CPU al transcribir; 4 = ~50 % y un 25 % más rápido
+device = "cpu"             # "cpu" o "cuda" (solo GPUs NVIDIA con CUDA)
+compute_type = "int8"      # "int8" en CPU; en GPUs antiguas sin fp16/int8 usar "float32"
+cpu_threads = 2            # 2 para carga ligera; 4-6 en equipos modernos (ideal con large-v3-turbo)
 beam_size = 5              # 1 = más rápido, 5 = más preciso
 language = "auto"          # "auto" o un código como "es" o "en"
 languages = ["es", "en"]   # con "auto": idiomas posibles; el primero es el preferido

@@ -14,6 +14,7 @@
   --audio: #6c5ce7;
   --shot: #8a8a8f;
   --mark: #fff0a8;
+  --warn: #b57c00;
   --danger: #b3261e;
   font-family: "Segoe UI", system-ui, sans-serif;
   font-size: 14px;
@@ -36,6 +37,7 @@
     --audio: #a29bfe;
     --shot: #8a8a93;
     --mark: #6b5b12;
+    --warn: #f0b429;
     --danger: #f2b8b5;
     color-scheme: dark;
   }
@@ -59,8 +61,10 @@ code, pre { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12.5px
   text-decoration: none; color: var(--text); padding: 6px 12px; border-radius: 6px;
 }
 .topbar nav a.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.status { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+.status { margin-left: auto; font-size: 12.5px; color: var(--muted); text-decoration: none; }
+.status:hover { color: var(--text); }
 .status.ok::before { content: "●"; color: var(--accent); margin-right: 6px; }
+.status.paused::before { content: "●"; color: var(--warn); margin-right: 6px; }
 .status.off::before { content: "●"; color: var(--danger); margin-right: 6px; }
 
 button, input, select, textarea {
@@ -107,6 +111,12 @@ button.primary, #save { background: var(--accent); color: #fff; border-color: va
 }
 .detail-head { display: flex; align-items: baseline; gap: 12px; }
 .detail-head h2 { margin: 0; font-size: 18px; }
+.detail-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; font-size: 12.5px; }
+.detail-actions .btn-subtle { padding: 3px 9px; font-size: 12px; }
+.detail-actions .btn-subtle:disabled { opacity: .55; cursor: default; }
+.detail-actions .action-feedback.ok { color: var(--accent); }
+.detail-actions .action-feedback.fail { color: var(--danger); }
+.settings-warning { background: var(--paused); color: var(--text); border: 1px solid var(--warn); border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
 .detail-body { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; margin-top: 10px; }
 .detail figure { margin: 0; }
 .detail figure img { width: 100%; border: 1px solid var(--border); border-radius: 6px; }

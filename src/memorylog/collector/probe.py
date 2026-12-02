@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -24,6 +25,14 @@ class Rect:
     top: int
     width: int
     height: int
+
+
+@dataclass(frozen=True)
+class VisibleWindow:
+    hwnd: int
+    process_name: str | None
+    title: str
+    monitor: Rect | None
 
 
 class WindowProbe(Protocol):
@@ -52,6 +61,7 @@ _WTS_CURRENT_SESSION = 0xFFFFFFFF
 _WTS_SESSION_INFO_EX = 25
 _WTS_SESSIONSTATE_LOCK = 0
 _MONITOR_DEFAULTTONEAREST = 2
+_DWMWA_CLOAKED = 14
 _LOCK_PROCESSES = {"lockapp.exe", "logonui.exe"}
 _UWP_HOST = "applicationframehost.exe"
 
@@ -83,6 +93,18 @@ class Win32Probe:
         ]
         self._wtsapi32.WTSQuerySessionInformationW.restype = wintypes.BOOL
         self._wtsapi32.WTSFreeMemory.argtypes = [ctypes.c_void_p]
+        try:
+            self._dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+            self._dwmapi.DwmGetWindowAttribute.argtypes = [
+                wintypes.HWND,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+            ]
+            self._dwmapi.DwmGetWindowAttribute.restype = ctypes.c_long
+        except OSError:
+            self._dwmapi = None
+        self._proc_lock = threading.Lock()
         self._proc_cache: dict[int, tuple[float, str | None, str | None]] = {}
 
     def foreground(self) -> Foreground | None:
@@ -117,9 +139,10 @@ class Win32Probe:
 
     def _process_info(self, pid: int) -> tuple[str | None, str | None]:
         now = time.monotonic()
-        cached = self._proc_cache.get(pid)
-        if cached and now - cached[0] < 60:
-            return cached[1], cached[2]
+        with self._proc_lock:
+            cached = self._proc_cache.get(pid)
+            if cached and now - cached[0] < 60:
+                return cached[1], cached[2]
         name = exe = None
         try:
             proc = self._psutil.Process(pid)
@@ -130,10 +153,63 @@ class Win32Probe:
                 exe = None
         except (self._psutil.NoSuchProcess, self._psutil.AccessDenied, OSError):
             pass
-        if len(self._proc_cache) > 512:
-            self._proc_cache.clear()
-        self._proc_cache[pid] = (now, name, exe)
+        with self._proc_lock:
+            if len(self._proc_cache) > 512:
+                self._proc_cache.clear()
+            self._proc_cache[pid] = (now, name, exe)
         return name, exe
+
+    def _is_cloaked(self, hwnd: int) -> bool:
+        if self._dwmapi is None:
+            return False
+        cloaked = wintypes.DWORD(0)
+        try:
+            hr = self._dwmapi.DwmGetWindowAttribute(
+                hwnd, _DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
+            )
+            return hr == 0 and cloaked.value != 0
+        except Exception:
+            return False
+
+    def visible_windows(self) -> list[VisibleWindow]:
+        """Visible, non-minimized, non-cloaked top-level windows with their monitor."""
+        windows: list[VisibleWindow] = []
+
+        def _cb(hwnd: int, _: object) -> bool:
+            try:
+                if not self._win32gui.IsWindowVisible(hwnd) or self._win32gui.IsIconic(hwnd):
+                    return True
+                if self._is_cloaked(hwnd):
+                    return True
+                rect = self._win32gui.GetWindowRect(hwnd)
+                if rect[2] <= rect[0] or rect[3] <= rect[1]:
+                    return True
+                title = self._win32gui.GetWindowText(hwnd) or ""
+                _, pid = self._win32process.GetWindowThreadProcessId(hwnd)
+                name, _ = self._process_info(pid)
+                if name and name.lower() == _UWP_HOST:
+                    child_pid = self._uwp_child_pid(hwnd, pid)
+                    if child_pid:
+                        name, _ = self._process_info(child_pid)
+                if not name and not title:
+                    return True
+                windows.append(
+                    VisibleWindow(
+                        hwnd=hwnd,
+                        process_name=name,
+                        title=title,
+                        monitor=self.monitor_rect(hwnd),
+                    )
+                )
+            except Exception:
+                pass
+            return True
+
+        try:
+            self._win32gui.EnumWindows(_cb, None)
+        except Exception:
+            pass
+        return windows
 
     def idle_seconds(self) -> float:
         info = _LASTINPUTINFO(cbSize=ctypes.sizeof(_LASTINPUTINFO))
@@ -156,9 +232,10 @@ class Win32Probe:
             try:
                 # WTSINFOEXW: DWORD Level; then (8-byte aligned, it holds LARGE_INTEGERs)
                 # WTSINFOEX_LEVEL1_W { ULONG SessionId; INT SessionState; LONG SessionFlags; ...}
-                flags = ctypes.c_long.from_address(buf.value + 16).value
-                if flags == _WTS_SESSIONSTATE_LOCK:
-                    return True
+                if size.value >= 20 and ctypes.c_ulong.from_address(buf.value).value == 1:
+                    flags = ctypes.c_long.from_address(buf.value + 16).value
+                    if flags == _WTS_SESSIONSTATE_LOCK:
+                        return True
             finally:
                 self._wtsapi32.WTSFreeMemory(buf)
         fg = self._win32gui.GetForegroundWindow()

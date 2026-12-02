@@ -20,7 +20,8 @@ async function runSearch(ev) {
     const { body } = await api(`/api/search?${p}`);
     count.textContent = body.length ? `${body.length} resultados (más recientes primero)` : "Sin resultados.";
     for (const h of body) {
-      const link = el("a", { href: `/day?date=${h.date}&ts=${h.ts}&tab=combined` }, `${h.date} ${h.time}`);
+      const tab = h.kind === "audio" ? "audio" : "combined";
+      const link = el("a", { href: `/day?date=${encodeURIComponent(h.date)}&ts=${h.ts}&tab=${tab}` }, `${h.date} ${h.time}`);
       list.append(el("li", {},
         el("div", { class: "meta" }, link, ` · ${KIND_LABEL[h.kind] || h.kind}${h.who ? " · " + h.who : ""}`),
         el("div", {}, highlighted(h.snippet))));

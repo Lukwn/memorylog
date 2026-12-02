@@ -136,10 +136,17 @@ class Spool:
         }
 
 
+_ECHO_BUCKET_MS = 3000
+
+
 def make_key(source: str, start_ts: int) -> str:
     return f"{start_ts}-{source}"
 
 
-def _key_order(key: str) -> tuple[int, str]:
+def _key_order(key: str) -> tuple[int, int, int, str]:
     head, _, tail = key.partition("-")
-    return (int(head) if head.isdigit() else 0, tail)
+    ts = int(head) if head.isdigit() else 0
+    # Order "system" before "mic" within the same echo window so echo-duplicate
+    # mic segments are dropped before insert instead of inserted then deleted.
+    source_rank = 0 if tail == "system" else 1
+    return (ts // _ECHO_BUCKET_MS, source_rank, ts, tail)

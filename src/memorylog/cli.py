@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from datetime import date
 from pathlib import Path
@@ -17,12 +18,19 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--config", type=Path, default=None, help="ruta de config.toml")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("daemon", help="arranca el colector con icono en la bandeja")
-    sub.add_parser("mcp", help="servidor MCP por stdio (lo lanza el cliente de Claude)")
+    mcp = sub.add_parser("mcp", help="servidor MCP por stdio (lo lanza el cliente de Claude)")
+    mcp.add_argument(
+        "--cursor",
+        default=None,
+        help="cursor para get_pending/mark_processed (defecto: MEMORYLOG_CURSOR o 'claude')",
+    )
     exp = sub.add_parser("export", help="regenera el Markdown de un día")
     exp.add_argument("--date", type=date.fromisoformat, default=None, help="YYYY-MM-DD (hoy)")
     tl = sub.add_parser("timeline", help="muestra la línea de tiempo en la consola")
     tl.add_argument("start", nargs="?", default=None, help="YYYY-MM-DD o ISO 8601 (hoy)")
     tl.add_argument("end", nargs="?", default=None)
+    tl.add_argument("--after", default=None, help="continuar desde esta marca ISO 8601")
+    tl.add_argument("--all", action="store_true", help="mostrar todo sin paginar")
     auto = sub.add_parser("autostart", help="arranque automático al iniciar sesión")
     auto.add_argument("action", choices=["on", "off", "status"])
     menu = sub.add_parser("shortcut", help="acceso directo en el menú Inicio (como una app)")
@@ -35,7 +43,9 @@ def _parser() -> argparse.ArgumentParser:
     dl.add_argument("--yes", action="store_true", help="no pedir confirmación")
     audio_sub.add_parser("status", help="estado del modelo y de la cola de transcripción")
     bench = audio_sub.add_parser("benchmark", help="mide la velocidad de transcripción")
-    bench.add_argument("file", type=Path, help="fichero de audio (wav, mp3, m4a...)")
+    bench.add_argument("file", type=Path, help="fichero de audio WAV PCM de 16 bits")
+    bench.add_argument("--model", default=None, help="por defecto, el de config.toml")
+    bench.add_argument("--threads", type=int, default=None, help="hilos de CPU (cpu_threads)")
     bench.add_argument("--device", choices=["cpu", "cuda"], default=None)
     bench.add_argument("--compute-type", default=None)
     bench.add_argument("--beam-size", type=int, default=None)
@@ -93,9 +103,14 @@ def main(argv: list[str] | None = None) -> int:
         return run_daemon(settings, config_path)
 
     if args.command == "mcp":
-        from memorylog.mcp_server import run_mcp
+        from memorylog.mcp_server import CURSOR, run_mcp
 
-        return run_mcp(settings)
+        cursor = args.cursor or os.environ.get("MEMORYLOG_CURSOR") or CURSOR
+        try:
+            return run_mcp(settings, cursor=cursor)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
 
     if args.command == "export":
         from memorylog.export_md import export_day
@@ -103,14 +118,23 @@ def main(argv: list[str] | None = None) -> int:
         dest = export_day(
             settings.paths.db, settings.export_dir, args.date or date.today(), settings.timeline
         )
-        print(dest)
+        _print(str(dest))
         return 0
 
     if args.command == "timeline":
         from memorylog.mcp_server import Tools
 
-        tools = Tools(db_path=settings.paths.db, cfg=settings.timeline)
-        _print(tools.get_timeline(args.start or date.today().isoformat(), args.end))
+        tl_cfg = (
+            settings.timeline.model_copy(update={"max_output_chars": 10_000_000})
+            if args.all
+            else settings.timeline
+        )
+        tools = Tools(
+            db_path=settings.paths.db,
+            cfg=tl_cfg,
+            excerpt_chars=settings.audio.excerpt_chars,
+        )
+        _print(tools.get_timeline(args.start or date.today().isoformat(), args.end, args.after))
         return 0
 
     if args.command == "audio":
@@ -216,10 +240,14 @@ def _benchmark(args, settings) -> int:
 
     from memorylog.audio import models
 
+    if args.threads is not None and not (1 <= args.threads <= 64):
+        raise SystemExit("--threads debe estar entre 1 y 64.")
     cfg = settings.audio.model_copy(
         update={
             k: v
             for k, v in {
+                "model": args.model,
+                "cpu_threads": args.threads,
                 "device": args.device,
                 "compute_type": args.compute_type,
                 "beam_size": args.beam_size,
@@ -228,7 +256,10 @@ def _benchmark(args, settings) -> int:
         }
     )
     if not models.is_present(settings.paths.models, cfg.model):
-        print("Falta el modelo: ejecuta `memorylog audio download-model`.")
+        _print(
+            f"Falta el modelo '{cfg.model}':"
+            f" ejecuta `memorylog audio download-model --model {cfg.model}`."
+        )
         return 1
     models.force_offline()
     from memorylog.audio.worker import whisper_transcriber
@@ -263,11 +294,16 @@ def _read_wav_16k(path: Path):
 
     from memorylog.audio.resample import Resampler, to_mono
 
-    with wave.open(str(path), "rb") as w:
-        if w.getsampwidth() != 2:
-            raise SystemExit("Solo se admiten ficheros WAV PCM de 16 bits.")
-        rate, channels = w.getframerate(), w.getnchannels()
-        data = w.readframes(w.getnframes())
+    try:
+        with wave.open(str(path), "rb") as w:
+            if w.getsampwidth() != 2:
+                raise SystemExit("Solo se admiten ficheros WAV PCM de 16 bits.")
+            rate, channels = w.getframerate(), w.getnchannels()
+            data = w.readframes(w.getnframes())
+    except wave.Error as exc:
+        raise SystemExit(
+            "El fichero no es un WAV PCM de 16 bits válido (convierte antes mp3/m4a a WAV)."
+        ) from exc
     mono = to_mono(np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0, channels)
     return Resampler(rate).process(mono)
 
@@ -295,7 +331,8 @@ def _audio_worker(settings) -> int:
 
 
 def _print(text: str) -> None:
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     print(text)
 
 

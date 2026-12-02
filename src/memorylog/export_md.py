@@ -22,11 +22,13 @@ from memorylog.timeline import (
 )
 from memorylog.timeutil import day_bounds, fmt_duration, hm, now_ms
 
-_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>|#])")
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>#])")
+_MD_TABLE_SPECIAL = re.compile(r"([\\`*_\[\]<>|#])")
 
 
-def md_escape(text: str) -> str:
-    return _MD_SPECIAL.sub(r"\\\1", text)
+def md_escape(text: str, *, table: bool = True) -> str:
+    """Escape Markdown special characters; `|` is only escaped inside table cells."""
+    return (_MD_TABLE_SPECIAL if table else _MD_SPECIAL).sub(r"\\\1", text)
 
 
 def render_day(reader: Reader, day: date, cfg: TimelineConfig) -> str:
@@ -34,27 +36,67 @@ def render_day(reader: Reader, day: date, cfg: TimelineConfig) -> str:
     end = min(end, max(start, now_ms()))
     sessions = clip(reader.sessions_between(start, end), start, end)
     audio = reader.audio_between(start, end)
+    meetings = reader.meetings_between(start, end)
     lines = [f"# Actividad {day.isoformat()}", ""]
-    if not sessions and not audio:
+    if not sessions and not audio and not meetings:
         lines.append("Sin actividad registrada.")
         return "\n".join(lines) + "\n"
     if not sessions:
-        return "\n".join(lines + _audio_section(audio)) + "\n"
+        if meetings:
+            lines += _meetings_section(meetings)
+        if audio:
+            if meetings:
+                lines.append("")
+            lines += _audio_section(audio)
+        return "\n".join(lines) + "\n"
     app_totals, state_totals = totals(sessions)
     lines += [render_header(start, end, state_totals), ""]
     lines += ["## Tiempo por aplicación", "", "| Aplicación | Tiempo |", "|---|---|"]
     for app, ms in sorted(app_totals.items(), key=lambda kv: kv[1], reverse=True):
-        lines.append(f"| {md_escape(app)} | {fmt_duration(ms)} |")
+        lines.append(f"| {md_escape(app, table=True)} | {fmt_duration(ms)} |")
+    if meetings:
+        lines += [""] + _meetings_section(meetings)
     lines += ["", "## Línea de tiempo", ""]
-    for b in build_blocks(sessions, cfg.min_block_s * 1000):
-        label = md_escape(block_label(b, cfg))
-        suffix = " *(en curso)*" if b.open else ""
-        lines.append(
-            f"- **{hm(b.start)}–{hm(b.end)}** ({fmt_duration(b.duration_ms)}) {label}{suffix}"
+    tl_items: list[tuple[int, int, str]] = []
+    for m in meetings:
+        suffix = " *(en curso)*" if not m.closed else ""
+        tl_items.append(
+            (
+                m.start_ts,
+                -1,
+                f"- **{hm(m.start_ts)}–{hm(m.end_ts)}** ({fmt_duration(m.duration_ms)})"
+                f" 📞 reunión ({md_escape(m.app, table=False)}){suffix}",
+            )
         )
+    for b in build_blocks(sessions, cfg.min_block_s * 1000):
+        label = md_escape(block_label(b, cfg), table=False)
+        suffix = " *(en curso)*" if b.open else ""
+        tl_items.append(
+            (
+                b.start,
+                0,
+                f"- **{hm(b.start)}–{hm(b.end)}** ({fmt_duration(b.duration_ms)}) {label}{suffix}",
+            )
+        )
+    tl_items.sort(key=lambda it: (it[0], it[1]))
+    lines += [line for _, _, line in tl_items]
     if audio:
         lines += [""] + _audio_section(audio)
     return "\n".join(lines) + "\n"
+
+
+def _meetings_section(meetings) -> list[str]:
+    total = sum(m.duration_ms for m in meetings)
+    count = len(meetings)
+    word = "reunión" if count == 1 else "reuniones"
+    lines = ["## Reuniones", "", f"{count} {word} · total {fmt_duration(total)}", ""]
+    for m in meetings:
+        suffix = " *(en curso)*" if not m.closed else ""
+        lines.append(
+            f"- **{hm(m.start_ts)}–{hm(m.end_ts)}** ({fmt_duration(m.duration_ms)})"
+            f" 📞 {md_escape(m.app, table=False)}{suffix}"
+        )
+    return lines
 
 
 def _audio_section(audio: list[AudioSegmentRow]) -> list[str]:
@@ -64,8 +106,8 @@ def _audio_section(audio: list[AudioSegmentRow]) -> list[str]:
         lines += [total, ""]
     for span in merge_audio(audio, AUDIO_MERGE_GAP_MS):
         lang = f" ({span.language})" if span.language else ""
-        header = f"**{hm(span.start)}–{hm(span.end)}** {md_escape(span.who)}{lang}"
-        lines += [f"- {header}", "", f"  > {md_escape(span.text)}", ""]
+        header = f"**{hm(span.start)}–{hm(span.end)}** {md_escape(span.who, table=False)}{lang}"
+        lines += [f"- {header}", "", f"  > {md_escape(span.text, table=False)}", ""]
     return lines
 
 

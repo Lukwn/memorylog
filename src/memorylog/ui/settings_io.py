@@ -8,15 +8,21 @@ original (atomically).
 from __future__ import annotations
 
 import os
+import tempfile
+import threading
+import tomllib
 import types
 import typing
 from pathlib import Path
 from typing import Any, Literal
 
 import tomlkit
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+from tomlkit.exceptions import TOMLKitError
 
-from memorylog.config import Settings
+from memorylog.config import Settings, load_settings
+
+_SAVE_LOCK = threading.RLock()
 
 SECTIONS: dict[str, str] = {
     "collector": "Colector",
@@ -60,6 +66,8 @@ LABELS: dict[str, str] = {
     "audio.beam_size": "Beam size (1 rápido, 5 preciso)",
     "audio.language": "Idioma (auto, es, en...)",
     "audio.languages": "Idiomas posibles con «auto» (uno por línea)",
+    "audio.language_min_prob": "Probabilidad mínima para otros idiomas (0-1)",
+    "audio.min_confidence": "Confianza mínima de transcripción (0-1)",
     "audio.vocabulary": "Vocabulario propio: siglas, productos, nombres (uno por línea)",
     "audio.echo_window_s": "Eco micrófono/sistema: ventana de comparación (s)",
     "audio.mic_mode": "Micrófono: solo en reuniones o siempre",
@@ -94,6 +102,11 @@ LABELS: dict[str, str] = {
 }
 
 
+def _is_optional(annotation: Any) -> bool:
+    origin = typing.get_origin(annotation)
+    return origin in (typing.Union, types.UnionType) and type(None) in typing.get_args(annotation)
+
+
 def _field_type(annotation: Any) -> tuple[str, list[str] | None]:
     origin = typing.get_origin(annotation)
     if origin is Literal:
@@ -108,14 +121,18 @@ def _field_type(annotation: Any) -> tuple[str, list[str] | None]:
     ), None
 
 
-def describe(settings: Settings) -> list[dict]:
+def describe(settings: Settings, overrides: dict[str, dict[str, Any]] | None = None) -> list[dict]:
     sections = []
     for name, title in SECTIONS.items():
         model: BaseModel = getattr(settings, name)
+        raw_section = overrides.get(name, {}) if isinstance(overrides, dict) else {}
         fields = []
         for key, info in type(model).model_fields.items():
             kind, choices = _field_type(info.annotation)
-            value = getattr(model, key)
+            if isinstance(raw_section, dict) and key in raw_section:
+                value = raw_section[key]
+            else:
+                value = getattr(model, key)
             if isinstance(value, Path):
                 value = str(value)
             fields.append(
@@ -131,6 +148,40 @@ def describe(settings: Settings) -> list[dict]:
     return sections
 
 
+def _summarise_error(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        err = exc.errors()[0]
+        where = ".".join(str(p) for p in err.get("loc", ()))
+        return f"{where}: {err.get('msg', 'valor no válido')}"
+    if isinstance(exc, (tomllib.TOMLDecodeError, TOMLKitError)):
+        return "sintaxis TOML no válida"
+    return type(exc).__name__
+
+
+def describe_file(config_path: Path) -> tuple[list[dict], str | None]:
+    """Describe editable settings for the UI, tolerating an invalid config.toml on disk."""
+    try:
+        current = load_settings(config_path, create=False)
+        return describe(current), None
+    except ValidationError as exc:
+        raw: dict[str, Any] = {}
+        try:
+            raw = tomlkit.parse(config_path.read_text(encoding="utf-8")).unwrap()
+        except (OSError, TOMLKitError):
+            pass
+        warning = (
+            f"config.toml tiene un valor no válido ({_summarise_error(exc)}). "
+            "Corrige el campo y guarda para repararlo."
+        )
+        return describe(Settings(), overrides=raw), warning
+    except (tomllib.TOMLDecodeError, TOMLKitError, OSError) as exc:
+        warning = (
+            f"No se pudo leer config.toml ({_summarise_error(exc)}). "
+            "Se muestran los valores por defecto; revisa el archivo antes de guardar."
+        )
+        return describe(Settings()), warning
+
+
 def _coerce(kind: str, value: Any) -> Any:
     if kind == "list":
         if isinstance(value, str):
@@ -138,32 +189,88 @@ def _coerce(kind: str, value: Any) -> Any:
         return [str(v).strip() for v in value if str(v).strip()]
     if kind == "path":
         return str(value).strip() or None
+    if kind in ("int", "float"):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
     return value
+
+
+def _write_atomic(config_path: Path, text: str) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=config_path.parent, prefix=f"{config_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, config_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def save(config_path: Path, changes: dict[str, dict[str, Any]]) -> Settings:
     """Apply changes; raises pydantic.ValidationError (file untouched) or KeyError."""
-    text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
-    doc = tomlkit.parse(text)
-    current = Settings(**doc.unwrap())
-    for section, values in changes.items():
-        if section not in SECTIONS:
-            raise KeyError(section)
-        model = getattr(current, section)
-        fields = type(model).model_fields
-        table = doc.get(section)
-        if table is None:
-            table = tomlkit.table()
-            doc[section] = table
-        for key, raw in values.items():
-            if key not in fields:
-                raise KeyError(f"{section}.{key}")
-            kind, _ = _field_type(fields[key].annotation)
-            value = _coerce(kind, raw)
-            old = getattr(model, key)
-            if (str(old) if isinstance(old, Path) else old) == value:
-                continue
-            if value is None:
+    with _SAVE_LOCK:
+        text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+        doc = tomlkit.parse(text)
+        raw_doc = doc.unwrap()
+        try:
+            current: Settings | None = Settings(**raw_doc)
+        except ValidationError:
+            current = None
+        defaults = Settings()
+        candidate: dict[str, Any] = {
+            sec: dict(vals) if isinstance(vals, dict) else vals for sec, vals in raw_doc.items()
+        }
+        pending_updates: list[tuple[str, str, str, bool, Any]] = []
+
+        for section, values in changes.items():
+            if section not in SECTIONS:
+                raise KeyError(section)
+            if not isinstance(values, dict):
+                raise KeyError(section)
+            model = getattr(current if current is not None else defaults, section)
+            fields = type(model).model_fields
+            cand_sec = candidate.setdefault(section, {})
+            if not isinstance(cand_sec, dict):
+                cand_sec = {}
+                candidate[section] = cand_sec
+            for key, raw in values.items():
+                if key not in fields:
+                    raise KeyError(f"{section}.{key}")
+                annotation = fields[key].annotation
+                kind, _ = _field_type(annotation)
+                optional = _is_optional(annotation)
+                value = _coerce(kind, raw)
+                if current is not None:
+                    old = getattr(model, key)
+                    old_cmp = str(old) if isinstance(old, Path) else old
+                else:
+                    old_cmp = cand_sec.get(key)
+                # Only treat cleared value as unchanged if optional and already None.
+                if value == old_cmp and not (value is None and not optional):
+                    continue
+                if value is None and optional:
+                    cand_sec.pop(key, None)
+                else:
+                    # Non-optional None stays in candidate so Pydantic reports ValidationError
+                    # instead of silently falling back to the default.
+                    cand_sec[key] = value
+                pending_updates.append((section, key, kind, optional, value))
+
+        # Validate the full candidate before mutating tomlkit or touching disk.
+        Settings(**candidate)
+
+        for section, key, kind, optional, value in pending_updates:
+            table = doc.get(section)
+            if table is None:
+                table = tomlkit.table()
+                doc[section] = table
+            if value is None and optional:
                 table.pop(key, None)
             elif kind == "list":
                 arr = tomlkit.array()
@@ -172,9 +279,30 @@ def save(config_path: Path, changes: dict[str, dict[str, Any]]) -> Settings:
                 table[key] = arr
             else:
                 table[key] = value
-    new_text = tomlkit.dumps(doc)
-    validated = Settings(**tomlkit.parse(new_text).unwrap())
-    tmp = config_path.with_name(config_path.name + ".tmp")
-    tmp.write_text(new_text, encoding="utf-8")
-    os.replace(tmp, config_path)
-    return validated
+
+        new_text = tomlkit.dumps(doc)
+        validated = Settings(**tomlkit.parse(new_text).unwrap())
+        _write_atomic(config_path, new_text)
+        return validated
+
+
+def add_exclusion(
+    config_path: Path, process_name: str, mode: Literal["full", "screen"]
+) -> tuple[Settings, bool]:
+    """Append a process to exclusions.processes or exclusions.screen_processes.
+
+    Returns (validated_settings, added) where added is False if already present.
+    """
+    if mode not in ("full", "screen"):
+        raise ValueError("Modo de exclusión no válido")
+    proc = process_name.strip().lower()
+    if not proc or any(ch in proc for ch in ("\n", "\r", "\x00")):
+        raise ValueError("Nombre de proceso no válido")
+    key = "processes" if mode == "full" else "screen_processes"
+    with _SAVE_LOCK:
+        current = load_settings(config_path, create=False)
+        existing = list(getattr(current.exclusions, key))
+        if proc in {p.lower() for p in existing}:
+            return current, False
+        validated = save(config_path, {"exclusions": {key: [*existing, proc]}})
+        return validated, True

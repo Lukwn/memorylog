@@ -44,36 +44,42 @@ def _same(a: str | None, b: str) -> bool:
     return a is not None and hmac.compare_digest(a.encode(), b.encode())
 
 
+def _apply_headers(response: Response) -> Response:
+    response.headers["Content-Security-Policy"] = CSP
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 def install(
     app: FastAPI, token: str, csrf: str, allowed_hosts: set[str], idle: IdleTracker
 ) -> None:
     @app.middleware("http")
     async def guard(request: Request, call_next) -> Response:
         if request.headers.get("host", "").lower() not in allowed_hosts:
-            return PlainTextResponse("Host no permitido.", status_code=400)
-        # Automatic polling from an open tab (status, auto-refresh) must not keep
-        # the server alive forever; only real use resets the idle timer.
-        if request.headers.get("x-background") != "1":
-            idle.touch()
+            return _apply_headers(PlainTextResponse("Host no permitido.", status_code=400))
         given = request.query_params.get("t")
         if given is not None:
             if not _same(given, token):
-                return PlainTextResponse(DENIED, status_code=401)
+                return _apply_headers(PlainTextResponse(DENIED, status_code=401))
+            if request.headers.get("x-background") != "1":
+                idle.touch()
             rest = {k: v for k, v in request.query_params.items() if k != "t"}
             target = request.url.path + (f"?{urlencode(rest)}" if rest else "")
             response = RedirectResponse(target, status_code=303)
             response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/")
-            return response
+            return _apply_headers(response)
         if not _same(request.cookies.get(COOKIE), token):
-            return PlainTextResponse(DENIED, status_code=401)
+            return _apply_headers(PlainTextResponse(DENIED, status_code=401))
         if request.method not in ("GET", "HEAD") and not _same(
             request.headers.get("x-csrf-token"), csrf
         ):
-            return PlainTextResponse("Falta el token CSRF.", status_code=403)
+            return _apply_headers(PlainTextResponse("Falta el token CSRF.", status_code=403))
+        # Automatic polling from an open tab (status, auto-refresh) must not keep
+        # the server alive forever; only authenticated real use resets the idle timer.
+        if request.headers.get("x-background") != "1":
+            idle.touch()
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = CSP
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers.setdefault("Cache-Control", "no-store")
-        return response
+        return _apply_headers(response)

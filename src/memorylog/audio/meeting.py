@@ -27,17 +27,76 @@ _CONSENT_KEY = (
 
 
 def _own_executables() -> set[str]:
-    """This process's interpreter (and its pythonw twin): our own mic use is not a meeting."""
+    """This interpreter and its twins: our own mic use is never a meeting."""
     names = set()
     for exe in {sys.executable, getattr(sys, "_base_executable", sys.executable)}:
         p = Path(exe)
         names.add(str(p).lower())
         names.add(str(p.with_name("pythonw.exe")).lower())
         names.add(str(p.with_name("python.exe")).lower())
+        names.add(str(p.with_name("memorylog.exe")).lower())
     return names
 
 
-def mic_users_from_registry() -> list[str]:
+def _live_processes() -> tuple[set[str], set[str]] | None:
+    """Lowercase (process names, exe paths) of currently running processes, or None on error."""
+    try:
+        import psutil
+
+        names: set[str] = set()
+        exes: set[str] = set()
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                info = proc.info
+            except (psutil.Error, OSError):
+                continue
+            name = info.get("name")
+            if name:
+                names.add(name.lower())
+            exe = info.get("exe")
+            if exe:
+                exes.add(exe.lower())
+        return names, exes
+    except Exception:
+        return None
+
+
+def _norm_token(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", text.lower())
+
+
+def filter_alive_users(
+    users: Iterable[str], live_names: set[str], live_exes: set[str]
+) -> list[str]:
+    """Drop stale ConsentStore entries whose process is no longer running (e.g. after a crash)."""
+    norm_names = {_norm_token(n.removesuffix(".exe")) for n in live_names}
+    alive: list[str] = []
+    for user in users:
+        low = user.lower()
+        if low.endswith(".exe"):
+            if low in live_names:
+                alive.append(low)
+            continue
+        # Packaged (UWP/MSIX) family name, e.g. "msteams_8wekyb3d8bbwe" -> "ms-teams.exe".
+        pkg = low.split("_", 1)[0]
+        if any(pkg in exe or low in exe for exe in live_exes):
+            alive.append(low)
+            continue
+        tokens = [
+            _norm_token(part)
+            for part in pkg.split(".")
+            if part not in ("microsoft", "windows") and len(_norm_token(part)) >= 4
+        ] or [_norm_token(pkg)]
+        if any(
+            tok and any(tok in name or name in tok for name in norm_names if name) for tok in tokens
+        ):
+            alive.append(low)
+    return alive
+
+
+def mic_users_from_registry(
+    live_processes: Callable[[], tuple[set[str], set[str]] | None] = _live_processes,
+) -> list[str]:
     """Apps using the microphone now: package family names and exe names, lowercase."""
     import winreg
 
@@ -66,6 +125,10 @@ def mic_users_from_registry() -> list[str]:
                                 users.append(Path(path).name)
                 elif in_use(sub):
                     users.append(name.lower())
+    if users:
+        live = live_processes()
+        if live is not None:
+            users = filter_alive_users(users, *live)
     return users
 
 
@@ -143,6 +206,7 @@ class MeetingDetector:
         self._window_titles = window_titles
         self._last_seen = None
         self._app: str | None = None
+        self._latched_browser: str | None = None
         self.state = MeetingState(False, None)
         self.started_at: int | None = None  # first detection of the current meeting
 
@@ -162,18 +226,29 @@ class MeetingDetector:
             titles = self._window_titles(browsers)
             if any(p.search(t) for p in self._patterns for t in titles):
                 return browsers[0]
+            # Once a browser meeting is detected, keep it active while that browser
+            # still holds the microphone even if the user switches to another tab.
+            if self._latched_browser and self._latched_browser in browsers:
+                return self._latched_browser
         return None
 
     def update(self, now: int) -> MeetingState:
+        failed = False
         try:
             app = self.detect()
         except Exception as exc:
             log.warning("meeting detection failed: %s", describe_error(exc))
             app = None
+            failed = True
         if app is not None:
             self._last_seen = now
             self._app = app
+            self._latched_browser = app if app in self._browsers else None
+        elif not failed:
+            self._latched_browser = None
         active = self._last_seen is not None and now - self._last_seen <= self._grace_ms
+        if not active:
+            self._latched_browser = None
         if active != self.state.active:
             if active:
                 self.started_at = now

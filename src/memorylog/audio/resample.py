@@ -50,3 +50,65 @@ class Resampler:
         next_pos = (positions[-1] + self._step) if positions.size else self._pos
         self._pos = next_pos - filtered.size
         return out
+
+
+class HighPassFilter:
+    """Streaming first-order IIR high-pass filter (pure NumPy, ~100 Hz default).
+
+    Removes low-frequency desk rumble and mains hum from microphone audio
+    without touching higher speech frequencies. Uses sub-blocked exact recurrence
+    for vectorized speed and numerical stability across arbitrary block sizes.
+    """
+
+    _BLOCK = 64
+
+    def __init__(self, cutoff_hz: float = 100.0, rate: int = TARGET_RATE) -> None:
+        self.cutoff_hz = cutoff_hz
+        self.rate = rate
+        self._alpha = float(1.0 / (1.0 + 2.0 * np.pi * cutoff_hz / rate))
+        idx = np.arange(self._BLOCK)
+        diff = idx[:, None] - idx[None, :]
+        # Lower-triangular recurrence matrix L[i, j] = alpha^(i - j) for i >= j.
+        self._mat = np.where(diff >= 0, self._alpha ** np.maximum(diff, 0), 0.0)
+        self._pow = self._alpha ** (idx + 1)
+        self._x_prev = 0.0
+        self._y_prev = 0.0
+
+    def reset(self) -> None:
+        self._x_prev = 0.0
+        self._y_prev = 0.0
+
+    def process(self, x: np.ndarray) -> np.ndarray:
+        if x.size == 0:
+            return x.astype(np.float32, copy=False)
+        xf = np.asarray(x, dtype=np.float64)
+        # First difference scaled by alpha: d[n] = alpha * (x[n] - x[n-1])
+        d = np.empty_like(xf)
+        d[0] = self._alpha * (xf[0] - self._x_prev)
+        if xf.size > 1:
+            d[1:] = self._alpha * np.diff(xf)
+        self._x_prev = float(xf[-1])
+
+        out = np.empty_like(xf)
+        n = xf.size
+        b = self._BLOCK
+        full = (n // b) * b
+        y_prev = self._y_prev
+
+        if full:
+            blocks = d[:full].reshape(-1, b)
+            local = blocks @ self._mat.T
+            out_blocks = out[:full].reshape(-1, b)
+            for i in range(local.shape[0]):
+                row = local[i] + self._pow * y_prev
+                out_blocks[i] = row
+                y_prev = float(row[-1])
+
+        rem = n - full
+        if rem:
+            tail = self._mat[:rem, :rem] @ d[full:] + self._pow[:rem] * y_prev
+            out[full:] = tail
+            y_prev = float(tail[-1])
+
+        self._y_prev = y_prev
+        return out.astype(np.float32)

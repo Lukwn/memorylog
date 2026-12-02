@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 
 from memorylog.config import TimelineConfig
 from memorylog.models import AudioSegmentRow, SessionRow
@@ -115,14 +116,19 @@ def _group_brief(blocks: list[Block], min_block_ms: int) -> list[Block]:
 
 
 def totals(sessions: list[SessionRow]) -> tuple[dict[str, int], dict[str, int]]:
-    """Return (per-app active ms, per-state ms)."""
-    apps: Counter[str] = Counter()
+    """Return (per-app active ms, per-state ms), aggregating app names case-insensitively."""
+    apps_by_key: Counter[str] = Counter()
+    casing_votes: dict[str, Counter[str]] = {}
     states: Counter[str] = Counter()
     for s in sessions:
         states[s.state] += s.duration_ms
         if s.state == "active":
-            apps[s.process_name or "?"] += s.duration_ms
-    return dict(apps), dict(states)
+            name = s.process_name or "?"
+            key = name.lower()
+            apps_by_key[key] += s.duration_ms
+            casing_votes.setdefault(key, Counter())[name] += s.duration_ms or 1
+    apps = {casing_votes[key].most_common(1)[0][0]: ms for key, ms in apps_by_key.items()}
+    return apps, dict(states)
 
 
 def _truncate(text: str, n: int) -> str:
@@ -151,7 +157,8 @@ def render_block(b: Block, cfg: TimelineConfig) -> str:
 
 
 def render_meeting_line(m) -> str:
-    return f"{hm(m.start_ts)}–{hm(m.end_ts)} {fmt_duration(m.duration_ms)} 📞 reunión ({m.app})"
+    line = f"{hm(m.start_ts)}–{hm(m.end_ts)} {fmt_duration(m.duration_ms)} 📞 reunión ({m.app})"
+    return line + " (en curso)" if not getattr(m, "closed", True) else line
 
 
 def render_items(
@@ -290,7 +297,9 @@ def render_audio_total(segments: list[AudioSegmentRow]) -> str | None:
 
 def render_header(start: int, end: int, state_totals: dict[str, int]) -> str:
     s, e = to_local(start), to_local(end)
-    ends_at_midnight = e.hour == 0 and e.minute == 0 and (e - s).total_seconds() <= 86400
+    ends_at_midnight = (
+        e.hour == 0 and e.minute == 0 and e.second == 0 and e.date() == s.date() + timedelta(days=1)
+    )
     if s.date() == e.date():
         rng = f"{s:%Y-%m-%d} {s:%H:%M}–{e:%H:%M}"
     elif ends_at_midnight:
@@ -344,6 +353,7 @@ def render_timeline(
     after_ts: int | None = None,
     more_hint: MoreHint | None = None,
     meetings: list | None = None,
+    excerpt_chars: int = 80,
 ) -> str:
     clipped = clip(sessions, start, end)
     audio = [a for a in audio or [] if a.end_ts > start and a.start_ts < end]
@@ -362,7 +372,13 @@ def render_timeline(
     if meetings:
         total = sum(m.duration_ms for m in meetings)
         tail.append(f"Reuniones: {len(meetings)} · {fmt_duration(total)}")
-    items = render_items(blocks, cfg, merge_audio(audio, AUDIO_MERGE_GAP_MS), meetings=meetings)
+    items = render_items(
+        blocks,
+        cfg,
+        merge_audio(audio, AUDIO_MERGE_GAP_MS),
+        excerpt_chars=excerpt_chars,
+        meetings=meetings,
+    )
     hint = more_hint or (lambda ts: f"Hay más desde {hm(ts)}: pide un rango más corto.")
     return paged_output([head], items, tail, cfg.max_output_chars, after_ts, hint)
 

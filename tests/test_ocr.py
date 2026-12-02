@@ -106,17 +106,76 @@ def test_file_fallback_is_upscaled(store, tmp_path):
 
 
 def test_queue_overflow_falls_back_to_file_and_no_double_ocr(store, tmp_path):
+    from memorylog.ocr.worker import _QUEUE_SIZE
+
     engine = SizeRecordingOcr()
     worker = OcrWorker(store, tmp_path, OcrConfig(), lambda: engine)
-    ids = [add_shot(store, tmp_path, T0 + i * MIN, f"s{i}") for i in range(6)]
+    total = _QUEUE_SIZE + 2
+    ids = [add_shot(store, tmp_path, T0 + i * MIN, f"s{i}") for i in range(total)]
     for i in ids:
-        worker.submit(i, 1, noise_image(i, (1920, 1080)))  # queue holds 4
-    assert worker.run_once() == 6
-    assert sorted(engine.sizes).count((1920, 1080)) == 4
+        worker.submit(i, 1, noise_image(i, (1920, 1080)))
+    assert worker.run_once() == total
+    assert sorted(engine.sizes).count((1920, 1080)) == _QUEUE_SIZE
     assert sorted(engine.sizes).count((2560, 1920)) == 2
     assert all(state == "done" for _, state, _ in states(store))
     worker.submit(ids[0], 1, noise_image(0, (1920, 1080)))  # already done: ignored
     assert worker.run_once() == 0
+
+
+def test_alt_tab_lru_dedup_marks_repeated_screens_same(store, tmp_path):
+    pages = [f"Ventana {k}\nContenido único {k}\nDetalle {k}" for k in range(8)]
+    # A -> B -> A -> B -> C should mark the repeated A and B as 'same'
+    seq = [pages[0], pages[1], pages[0], pages[1], pages[2]]
+    ids = [add_shot(store, tmp_path, T0 + i * MIN, f"tab{i}") for i in range(len(seq))]
+    worker = OcrWorker(store, tmp_path, OcrConfig(similarity=0.8), lambda: FakeOcr(seq))
+    assert worker.run_once() == len(seq)
+    result = {i: s for i, s, _ in states(store)}
+    assert [result[i] for i in ids] == ["done", "done", "same", "same", "done"]
+
+    # Fill past LRU capacity (6) so the oldest non-refreshed page gets evicted
+    more = [pages[3], pages[4], pages[5], pages[6], pages[7], pages[0]]
+    more_ids = [
+        add_shot(store, tmp_path, T0 + (len(seq) + i) * MIN, f"more{i}") for i in range(len(more))
+    ]
+    worker._engine = FakeOcr(more)
+    assert worker.run_once() == len(more)
+    result = {i: s for i, s, _ in states(store)}
+    assert result[more_ids[-1]] == "done"  # pages[0] was evicted after 6 newer unique pages
+
+
+def test_submit_wakes_wait_immediately(store, tmp_path):
+    import threading
+    import time
+
+    worker = OcrWorker(store, tmp_path, OcrConfig(), lambda: FakeOcr([]))
+    woke = threading.Event()
+
+    def waiter():
+        if worker.wait(5.0):
+            woke.set()
+
+    t = threading.Thread(target=waiter, daemon=True)
+    t.start()
+    time.sleep(0.05)
+    t0 = time.monotonic()
+    worker.submit(1, 1, noise_image(1, (64, 64)))
+    t.join(timeout=2.0)
+    assert woke.is_set() and (time.monotonic() - t0) < 1.0
+
+
+def test_worker_close_releases_engine(store, tmp_path):
+    closed = []
+
+    class ClosingOcr(FakeOcr):
+        def close(self):
+            closed.append(True)
+
+    add_shot(store, tmp_path, T0, "a")
+    worker = OcrWorker(store, tmp_path, OcrConfig(), lambda: ClosingOcr([PAGE_A]))
+    assert worker.run_once() == 1
+    worker.close()
+    worker.close()  # idempotent
+    assert closed == [True]
 
 
 def test_missing_ocr_engine_stops_quietly(store, tmp_path, caplog):
@@ -145,7 +204,7 @@ def test_ocr_text_is_searchable_and_listed(store, tmp_path):
     assert "🖼" in found and "[presupuesto]" in found
     text = tools.get_screen_text("2026-09-30")
     assert text.splitlines()[0] == "2 capturas con texto"
-    assert "09:00:00 m1 ?: Informe trimestral ⏎ Ventas 12.500 €" in text
+    assert "09:00:00 #1 m1 ?: Informe trimestral ⏎ Ventas 12.500 €" in text
     assert tools.search("presupuesto campaña") != "Sin resultados."
 
 

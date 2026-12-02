@@ -6,13 +6,14 @@ import ctypes
 import hashlib
 import logging
 import threading
+import time
 from collections.abc import Callable
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from memorylog.collector import retention
 from memorylog.collector.exclusions import ExclusionMatcher
-from memorylog.collector.probe import Foreground, WindowProbe
+from memorylog.collector.probe import Foreground, Rect, WindowProbe
 from memorylog.collector.screenshots import (
     ScreenGrabber,
     ScreenshotWriter,
@@ -21,13 +22,14 @@ from memorylog.collector.screenshots import (
 )
 from memorylog.collector.sessionizer import Sessionizer, classify
 from memorylog.config import Settings
+from memorylog.db.queries import Reader
 from memorylog.db.store import Store
 from memorylog.export_md import export_day
 from memorylog.logging_setup import describe_error
 from memorylog.models import Activity
 from memorylog.ocr.engine import OcrEngine
 from memorylog.ocr.worker import OcrWorker
-from memorylog.timeutil import now_ms, to_local
+from memorylog.timeutil import day_bounds, now_ms, to_local
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +59,7 @@ class Collector:
         self.mic_gated = (meetings is not None) if mic_gated is None else mic_gated
         self._meeting_id: int | None = None
         self._meeting_touch = 0
+        self._meeting_closed_at = 0
         self.settings = settings
         self.store = store
         self.probe = probe
@@ -67,14 +70,25 @@ class Collector:
             else None
         )
         self.matcher = ExclusionMatcher(settings.exclusions)
-        self.sessionizer = Sessionizer(store, int(settings.collector.heartbeat_s * 1000))
+        heartbeat_ms = int(settings.collector.heartbeat_s * 1000)
+        max_gap_ms = max(
+            60_000,
+            int(settings.collector.sample_interval_s * 1000 * 30),
+            heartbeat_ms * 6,
+        )
+        self.sessionizer = Sessionizer(store, heartbeat_ms, max_gap_ms=max_gap_ms)
         self.stop_event = threading.Event()
         self.on_pause_changed: Callable[[], None] | None = None
+        self.on_meeting_changed: Callable[[bool], None] | None = None
+        self.on_notify: Callable[[str], None] | None = None
         self._grabber_factory = grabber_factory
         self._grabber: ScreenGrabber | None = None
         self._writer: ScreenshotWriter | None = None
         self._lock = threading.RLock()
         self._paused = paused
+        self._pause_timer: threading.Timer | None = None
+        self._pause_until: int | None = None
+        self._meeting_active = False
         self._threads: list[threading.Thread] = []
         self._last_retention = 0
         self._last_export = 0
@@ -91,16 +105,57 @@ class Collector:
     def paused(self) -> bool:
         return self._paused
 
+    @property
+    def pause_until(self) -> int | None:
+        return self._pause_until
+
+    def _cancel_pause_timer(self) -> None:
+        with self._lock:
+            timer = self._pause_timer
+            self._pause_timer = None
+            self._pause_until = None
+        if timer is not None:
+            timer.cancel()
+
+    def pause_for(self, seconds: float | None) -> None:
+        """Pause capture indefinitely (None) or for `seconds`, then auto-resume."""
+        self._cancel_pause_timer()
+        if seconds is not None and seconds > 0:
+            with self._lock:
+                self._pause_until = self.clock() + int(seconds * 1000)
+                timer = threading.Timer(seconds, self._auto_resume)
+                timer.daemon = True
+                self._pause_timer = timer
+            timer.start()
+        self.set_paused(True, _keep_timer=True)
+
+    def _auto_resume(self) -> None:
+        with self._lock:
+            self._pause_timer = None
+            self._pause_until = None
+            if self.stop_event.is_set() or not self._paused:
+                return
+        self.set_paused(False)
+        if self.on_notify:
+            self.on_notify("Captura reanudada automáticamente.")
+
     def audio_allowed(self, kind: str = "system") -> bool:
         """Audio is captured while active or idle, never paused or locked; with
-        meeting detection, the microphone only during calls."""
+        meeting detection, the microphone only during non-excluded calls."""
         base = not self._paused and self._last_state != "locked"
         if kind == "mic" and self.mic_gated and self.meetings is not None:
+            app = self.meetings.state.app
+            if self.matcher.is_excluded_app(app):
+                return False
             return base and self.meetings.state.active
         return base
 
-    def set_paused(self, value: bool) -> None:
+    def set_paused(self, value: bool, *, _keep_timer: bool = False) -> None:
+        if not _keep_timer:
+            self._cancel_pause_timer()
         if value == self._paused:
+            if _keep_timer and self.on_pause_changed:
+                self.on_pause_changed()
             return
         self._paused = value
         log.info("capture %s", "paused" if value else "resumed")
@@ -145,9 +200,17 @@ class Collector:
                 log.debug("state -> %s", activity.state)
                 self._last_state = activity.state
             self._note_window_change(activity, fg, now)
-        if self.meetings is not None and not self._paused:
+            locked = self._last_state == "locked"
+        if self.meetings is not None and not self._paused and not locked:
             self.meetings.update(now)
         self._record_meeting(now)
+
+    def _set_meeting_active(self, active: bool) -> None:
+        if active == self._meeting_active:
+            return
+        self._meeting_active = active
+        if self.on_meeting_changed:
+            self.on_meeting_changed(active)
 
     def _record_meeting(self, now: int) -> None:
         """Persist detected calls as meetings rows (start, last mic use, app name)."""
@@ -156,22 +219,26 @@ class Collector:
         from memorylog.audio.meeting import meeting_label
 
         state = self.meetings.state
-        active = state.active and not self._paused
+        locked = self._last_state == "locked"
+        excluded = self.matcher.is_excluded_app(state.app)
+        active = state.active and not self._paused and not locked and not excluded
         last_seen = self.meetings.last_seen or now
         try:
             if active and self._meeting_id is None:
-                start = self.meetings.started_at or now
+                start = min(now, max(self._meeting_closed_at, self.meetings.started_at or now))
                 self._meeting_id = self.store.open_meeting(start, meeting_label(state.app))
                 self._meeting_touch = now
             elif active and now - self._meeting_touch >= self.settings.collector.heartbeat_s * 1000:
                 self.store.touch_meeting(self._meeting_id, last_seen)
                 self._meeting_touch = now
             elif not active and self._meeting_id is not None:
-                end = now if self._paused else last_seen
+                end = now if (self._paused or locked or excluded) else last_seen
                 self.store.touch_meeting(self._meeting_id, end, closed=True)
+                self._meeting_closed_at = end
                 self._meeting_id = None
         except Exception as exc:
             log.warning("could not record a meeting: %s", describe_error(exc))
+        self._set_meeting_active(active)
 
     def _note_window_change(self, activity: Activity | None, fg: Foreground | None, now: int):
         """Schedule an extra screenshot when the active window changes, moves or resizes.
@@ -202,29 +269,60 @@ class Collector:
         now = now if now is not None else self.clock()
         with self._lock:
             since_last = now - self._last_capture
-            due_event = self._capture_due is not None and now >= self._capture_due
+            due = self._capture_due
+            due_event = due is not None and now >= due
             if not due_event and since_last < cfg.interval_s * 1000:
                 return 0
             if since_last < cfg.min_gap_s * 1000:
                 return 0  # an event capture waits for the minimum gap
-            self._capture_due = None
-            self._last_capture = now
-        return self.screenshot_once(now)
+        saved, deferred = self._screenshot_once_detail(now)
+        if not deferred:
+            with self._lock:
+                # Preserve any newer window-change schedule created during capture.
+                if self._capture_due == due:
+                    self._capture_due = None
+                self._last_capture = now
+        return saved
 
     # -- screenshots -------------------------------------------------------
 
+    def _excluded_monitors(self, rects: list[Rect]) -> set[int]:
+        """Monitors currently displaying an excluded or screen-excluded window."""
+        visible_fn = getattr(self.probe, "visible_windows", None)
+        if visible_fn is None or not rects:
+            return set()
+        try:
+            windows = visible_fn()
+        except Exception as exc:
+            log.warning("visible_windows failed: %s", describe_error(exc))
+            return set()
+        blocked: set[int] = set()
+        for w in windows:
+            if self.matcher.is_excluded(w.process_name, w.title) or self.matcher.is_screen_excluded(
+                w.process_name, w.title
+            ):
+                m = pick_monitor(rects, w.monitor)
+                if m:
+                    blocked.add(m)
+        return blocked
+
     def screenshot_once(self, now: int | None = None) -> int:
+        return self._screenshot_once_detail(now)[0]
+
+    def _screenshot_once_detail(self, now: int | None = None) -> tuple[int, bool]:
+        """Return (saved_count, deferred). `deferred` is True when the foreground
+        changed relative to the last sample or mid-grab so a pending trigger should retry."""
         cfg = self.settings.screenshots
         if not cfg.enabled:
-            return 0
+            return 0, False
         activity, fg, _ = self._classify_now()
         if activity is None or activity.state != "active" or fg is None:
-            return 0
+            return 0, False
         if self.matcher.is_screen_excluded(fg.process_name, fg.title):
-            return 0  # "no screen" app: time is tracked, nothing visual is stored
+            return 0, False  # "no screen" app: time is tracked, nothing visual is stored
         with self._lock:
             if self.sessionizer.current != activity:
-                return 0  # window changed after the last sample; wait for the sampler
+                return 0, True  # window changed after the last sample; wait for the sampler
             session_id = self.sessionizer.current_id
         if self._grabber is None:
             self._grabber = self._grabber_factory()
@@ -237,22 +335,41 @@ class Collector:
             )
         grabber, writer = self._grabber, self._writer
         rects = grabber.monitors()
+        if not rects:
+            return 0, False
+        allowed_after: Callable[[], set[int]] | None = None
         if cfg.monitors == "all":
-            monitors = list(range(1, len(rects) + 1))
+            excluded = self._excluded_monitors(rects)
+            monitors = [m for m in range(1, len(rects) + 1) if m not in excluded]
+            if not monitors:
+                return 0, False
+            allowed_after = lambda: set(monitors) - self._excluded_monitors(rects)  # noqa: E731
         else:
-            monitors = [pick_monitor(rects, self.probe.monitor_rect(fg.hwnd))]
+            mon = pick_monitor(rects, self.probe.monitor_rect(fg.hwnd))
+            if not mon:
+                return 0, False
+            monitors = [mon]
+
+        invalidated = False
 
         def still_valid() -> bool:
+            nonlocal invalidated
             again, fg2, _ = self._classify_now()
-            return (
+            ok = (
                 again == activity
                 and fg2 is not None
                 and fg2.hwnd == fg.hwnd
                 and not self.matcher.is_screen_excluded(fg2.process_name, fg2.title)
             )
+            if not ok:
+                invalidated = True
+            return ok
 
         ts = now if now is not None else self.clock()
-        return capture_monitors(grabber, writer, monitors, ts, session_id, still_valid)
+        saved = capture_monitors(
+            grabber, writer, monitors, ts, session_id, still_valid, allowed_after
+        )
+        return saved, invalidated
 
     def ocr_once(self) -> int:
         return self.ocr.run_once() if self.ocr is not None else 0
@@ -274,10 +391,40 @@ class Collector:
                     (".wav",),
                 )
                 log.info("retention: %d raw audio files removed", removed)
+            optimize = getattr(self.store, "optimize", None)
+            if callable(optimize):
+                try:
+                    optimize()
+                except Exception as exc:
+                    log.warning("db optimize failed: %s", describe_error(exc))
             self._last_retention = now
         export = self.settings.export
         if export.enabled and now - self._last_export >= export.interval_min * 60_000:
             self.export_now(now)
+
+    def _yesterday_needs_export(self, yesterday: date) -> bool:
+        """True if yesterday has recorded activity and its Markdown file is missing or stale."""
+        start, end = day_bounds(yesterday)
+        try:
+            reader = Reader(self.store.db_path)
+            try:
+                has_data = bool(
+                    reader.sessions_between(start, end) or reader.audio_between(start, end)
+                )
+            finally:
+                reader.close()
+        except Exception as exc:
+            log.warning("yesterday export check failed: %s", describe_error(exc))
+            return False
+        if not has_data:
+            return False
+        dest = self.settings.export_dir / f"{yesterday.isoformat()}.md"
+        if not dest.exists():
+            return True
+        try:
+            return int(dest.stat().st_mtime * 1000) < end
+        except OSError:
+            return True
 
     def export_now(self, now: int | None = None) -> None:
         now = now if now is not None else self.clock()
@@ -285,6 +432,10 @@ class Collector:
         days = [today]
         if self._last_export_day is not None and self._last_export_day != today:
             days.insert(0, self._last_export_day)
+        elif self._last_export_day is None:
+            yesterday = today - timedelta(days=1)
+            if self._yesterday_needs_export(yesterday):
+                days.insert(0, yesterday)
         for day in days:
             try:
                 export_day(
@@ -307,6 +458,22 @@ class Collector:
                 log.error("%s failed: %s", getattr(fn, "__name__", "task"), describe_error(exc))
             self.stop_event.wait(interval_s)
 
+    def _ocr_loop(self) -> None:
+        assert self.ocr is not None
+        try:
+            # Wait briefly on startup unless a new screenshot arrives immediately.
+            self.ocr.wait(15)
+            while not self.stop_event.is_set():
+                try:
+                    self.ocr.run_once()
+                except Exception as exc:
+                    log.error("ocr_once failed: %s", describe_error(exc))
+                if self.stop_event.is_set():
+                    break
+                self.ocr.wait(_OCR_TICK_S)
+        finally:
+            self.ocr.close()
+
     def start(self) -> None:
         closed = self.store.close_dangling()
         if closed:
@@ -317,12 +484,14 @@ class Collector:
             ("screenshots", self.screenshot_tick, _SCREENSHOT_TICK_S, 5),
             ("maintenance", self.maintenance_once, _MAINTENANCE_TICK_S, 10),
         ]
-        if self.ocr is not None:
-            specs.append(("ocr", self.ocr_once, _OCR_TICK_S, 15))
         for name, fn, interval, delay in specs:
             t = threading.Thread(
                 target=self._loop, args=(fn, interval, delay), name=name, daemon=True
             )
+            t.start()
+            self._threads.append(t)
+        if self.ocr is not None:
+            t = threading.Thread(target=self._ocr_loop, name="ocr", daemon=True)
             t.start()
             self._threads.append(t)
         if self.audio is not None:
@@ -333,17 +502,30 @@ class Collector:
         log.info("collector started")
 
     def stop(self) -> None:
+        self._cancel_pause_timer()
         self.stop_event.set()
+        if self.ocr is not None:
+            self.ocr.wake()
+        # Stop sampler and flush active session/meeting first so shutdown/logoff
+        # leaves the DB clean even if slow audio teardown is cut short.
         for t in self._threads:
-            t.join(timeout=5)
-        if self.audio is not None:
-            self.audio.stop()
+            if t.name == "sampler":
+                t.join(timeout=1.0)
         with self._lock:
             self.sessionizer.close(self.clock())
             if self._meeting_id is not None and self.meetings is not None:
                 end = self.meetings.last_seen or self.clock()
                 self.store.touch_meeting(self._meeting_id, end, closed=True)
                 self._meeting_id = None
+        self._set_meeting_active(False)
+        deadline = time.monotonic() + 3.0
+        for t in self._threads:
+            if t.name != "sampler" and t.is_alive():
+                t.join(timeout=max(0.1, deadline - time.monotonic()))
+        if self.ocr is not None:
+            self.ocr.close()
+        if self.audio is not None:
+            self.audio.stop()
         if self.settings.export.enabled:
             self.export_now()
         log.info("collector stopped")
@@ -364,6 +546,7 @@ def _message_box(text: str) -> None:
 
 
 def run_daemon(settings: Settings, config_path: Path) -> int:
+    from memorylog.collector import autostart
     from memorylog.collector.app import DaemonApp, build_collector_factory
     from memorylog.collector.hotkey import HotkeyListener
     from memorylog.collector.probe import enable_dpi_awareness
@@ -380,8 +563,6 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
         # app that is already open and show its window, i.e. the web UI.
         log.info("daemon already running: opening the UI instead")
         try:
-            from memorylog.ui.launcher import open_ui
-
             open_ui(settings, config_path)
         except Exception as exc:
             log.warning("could not open the UI: %s", describe_error(exc))
@@ -389,15 +570,26 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
         return 0
     enable_dpi_awareness()
 
+    def _toggle_autostart() -> bool:
+        if autostart.is_enabled():
+            autostart.disable()
+            return False
+        autostart.enable()
+        return True
+
     app: DaemonApp | None = None
     tray = Tray(
         is_paused=lambda: app is not None and app.is_paused(),
         toggle_pause=lambda: app.toggle_pause(),
+        pause_for=lambda secs: app.pause_for(secs),
+        resume=lambda: app.resume(),
         export_now=lambda: app.export_now(),
         open_ui=lambda: open_ui(app.settings, config_path, notify=tray.notify),
         data_dir=str(paths.root),
         config_path=str(config_path),
         on_quit=lambda: None,
+        is_autostart=autostart.is_enabled,
+        toggle_autostart=_toggle_autostart,
     )
     app = DaemonApp(
         settings,

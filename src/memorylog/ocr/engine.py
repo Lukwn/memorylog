@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Protocol
+
+log = logging.getLogger(__name__)
 
 
 class OcrEngine(Protocol):
@@ -32,6 +35,10 @@ class WindowsOcr:
             raise RuntimeError("OCR language not available")
         self._engine = engine
         self._loop = asyncio.new_event_loop()
+        rec_lang = getattr(engine, "recognizer_language", None)
+        self.language_tag: str | None = getattr(rec_lang, "language_tag", None)
+        if self.language_tag:
+            log.info("Windows OCR initialized (language=%s)", self.language_tag)
 
     def recognize(self, image_bytes: bytes) -> str:
         return self._loop.run_until_complete(self._recognize(image_bytes))
@@ -41,18 +48,32 @@ class WindowsOcr:
         from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
 
         stream = InMemoryRandomAccessStream()
-        writer = DataWriter(stream)
-        writer.write_bytes(image_bytes)
-        await writer.store_async()
-        writer.detach_stream()
-        stream.seek(0)
-        decoder = await BitmapDecoder.create_async(stream)
-        bitmap = await decoder.get_software_bitmap_async()
-        result = await self._engine.recognize_async(bitmap)
-        return "\n".join(line.text for line in result.lines)
+        writer = None
+        bitmap = None
+        try:
+            writer = DataWriter(stream)
+            writer.write_bytes(image_bytes)
+            await writer.store_async()
+            writer.detach_stream()
+            stream.seek(0)
+            decoder = await BitmapDecoder.create_async(stream)
+            bitmap = await decoder.get_software_bitmap_async()
+            result = await self._engine.recognize_async(bitmap)
+            return "\n".join(line.text for line in result.lines)
+        finally:
+            for obj in (bitmap, writer, stream):
+                if obj is not None:
+                    close_fn = getattr(obj, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
     def close(self) -> None:
-        self._loop.close()
+        self._engine = None
+        if not self._loop.is_closed():
+            self._loop.close()
 
 
 def available_languages() -> list[str]:

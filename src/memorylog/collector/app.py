@@ -31,6 +31,20 @@ def summarise_config_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def format_pause_message(seconds: float | None) -> str:
+    """Short Spanish toast for pausing capture."""
+    if seconds is None or seconds <= 0:
+        return "Captura en pausa."
+    minutes = round(seconds / 60)
+    if minutes == 60:
+        return "Captura en pausa durante 1 hora."
+    if minutes >= 1:
+        unit = "minuto" if minutes == 1 else "minutos"
+        return f"Captura en pausa durante {minutes} {unit}."
+    secs = max(1, round(seconds))
+    return f"Captura en pausa durante {secs} s."
+
+
 class DaemonApp:
     def __init__(
         self,
@@ -59,13 +73,42 @@ class DaemonApp:
     def is_paused(self) -> bool:
         return self.collector is not None and self.collector.paused
 
-    def toggle_pause(self) -> None:
-        if self.collector is not None:
+    def pause_for(self, seconds: float | None) -> None:
+        if self.collector is None:
+            return
+        if hasattr(self.collector, "pause_for"):
+            self.collector.pause_for(seconds)
+        elif not self.collector.paused:
             self.collector.toggle_pause()
+        self.tray.notify(format_pause_message(seconds))
+
+    def resume(self) -> None:
+        if self.collector is None or not self.collector.paused:
+            return
+        if hasattr(self.collector, "set_paused"):
+            self.collector.set_paused(False)
+        else:
+            self.collector.toggle_pause()
+        self.tray.notify("Captura reanudada.")
+
+    def toggle_pause(self) -> None:
+        if self.collector is None:
+            return
+        if self.collector.paused:
+            self.resume()
+        else:
+            self.pause_for(None)
 
     def export_now(self) -> None:
-        if self.collector is not None:
+        if self.collector is None:
+            return
+        try:
             self.collector.export_now()
+        except Exception as exc:
+            log.warning("manual markdown export failed: %s", describe_error(exc))
+            self.tray.notify("No se pudo exportar el Markdown.")
+            return
+        self.tray.notify("Markdown exportado.")
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -138,12 +181,26 @@ class DaemonApp:
             return False
         with self._lock:
             paused = self.is_paused()
+            remaining_s: float | None = None
+            if paused and self.collector is not None:
+                pause_until = getattr(self.collector, "pause_until", None)
+                clock = getattr(self.collector, "clock", None)
+                if pause_until is not None and callable(clock):
+                    rem = (pause_until - clock()) / 1000.0
+                    if rem > 0:
+                        remaining_s = rem
             old_hotkey = self.settings.hotkey.pause
             if self.collector is not None:
                 self.collector.stop()
+            if hasattr(self.tray, "set_meeting_active"):
+                self.tray.set_meeting_active(False)
+            if not new.audio.enabled:
+                self.tray.set_audio_status(None)
             self.settings = new
             self.collector = self._collector_factory(new, self.store, paused)
             self.collector.start()
+            if paused and remaining_s is not None and hasattr(self.collector, "pause_for"):
+                self.collector.pause_for(remaining_s)
             if new.hotkey.pause != old_hotkey:
                 if self.hotkey is not None:
                     self.hotkey.stop()
@@ -157,7 +214,7 @@ class DaemonApp:
 CollectorFactory = Callable[[Settings, Store, bool], Collector]
 
 
-def _ocr_available(tray) -> bool:
+def _ocr_available(tray, *, notify: bool = True) -> bool:
     """Windows OCR needs at least one OCR language pack; without one, OCR is off
     (screenshots are not queued for it) and the user is told how to fix it."""
     try:
@@ -169,10 +226,11 @@ def _ocr_available(tray) -> bool:
     except Exception as exc:
         reason = f"OCR de Windows no disponible ({type(exc).__name__})"
     log.warning("ocr disabled: %s", reason)
-    tray.notify(
-        f"Texto de pantalla desactivado: {reason}. Instálalo en Configuración → Hora e idioma"
-        " → Idioma → tu idioma → Opciones → Reconocimiento óptico de caracteres."
-    )
+    if notify:
+        tray.notify(
+            f"Texto de pantalla desactivado: {reason}. Instálalo en Configuración → Hora e idioma"
+            " → Idioma → tu idioma → Opciones → Reconocimiento óptico de caracteres."
+        )
     return False
 
 
@@ -183,10 +241,10 @@ def build_collector_factory(config_path: Path, tray) -> CollectorFactory:
     from memorylog.ocr.engine import WindowsOcr
 
     probe = Win32Probe()
-
-    ocr_available = _ocr_available(tray)
+    ocr_warned = False
 
     def factory(settings: Settings, store: Store, paused: bool) -> Collector:
+        nonlocal ocr_warned
         audio = settings.audio
         # Meetings are always detected (1-2 ms every 2 s) so they show in the timeline;
         # they gate the microphone only with mic_mode = "meetings".
@@ -194,17 +252,29 @@ def build_collector_factory(config_path: Path, tray) -> CollectorFactory:
 
         meetings = MeetingDetector(audio)
         mic_gated = audio.enabled and audio.capture_mic and audio.mic_mode == "meetings"
+        ocr_factory = None
+        if settings.ocr.enabled:
+            if _ocr_available(tray, notify=not ocr_warned):
+                ocr_warned = False
+                ocr_factory = lambda: WindowsOcr(settings.ocr.language)  # noqa: E731
+            else:
+                ocr_warned = True
+        else:
+            ocr_warned = False
         collector = Collector(
             settings,
             store,
             probe,
             MssGrabber,
-            ocr_factory=(lambda: WindowsOcr(settings.ocr.language)) if ocr_available else None,
+            ocr_factory=ocr_factory,
             paused=paused,
             meetings=meetings,
             mic_gated=mic_gated,
         )
         collector.on_pause_changed = tray.refresh
+        if hasattr(tray, "set_meeting_active"):
+            collector.on_meeting_changed = tray.set_meeting_active
+        collector.on_notify = tray.notify
         if settings.audio.enabled:
             from memorylog.audio.service import AudioService
 
@@ -216,6 +286,8 @@ def build_collector_factory(config_path: Path, tray) -> CollectorFactory:
                 notify=tray.notify,
                 on_status=tray.set_audio_status,
             )
+        else:
+            tray.set_audio_status(None)
         return collector
 
     return factory

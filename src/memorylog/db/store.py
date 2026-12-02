@@ -168,9 +168,14 @@ class Store:
                 )
                 if cur.rowcount:
                     inserted += 1
-                    self._conn.execute(
+                    seg_id = cur.lastrowid
+                    fts_cur = self._conn.execute(
                         "INSERT INTO search_fts (kind, ref_id, ts, text) VALUES ('audio', ?, ?, ?)",
-                        (cur.lastrowid, start_ts, text),
+                        (seg_id, start_ts, text),
+                    )
+                    self._conn.execute(
+                        "UPDATE audio_segments SET fts_rowid = ? WHERE id = ?",
+                        (fts_cur.lastrowid, seg_id),
                     )
         return inserted
 
@@ -186,10 +191,24 @@ class Store:
 
     def delete_audio_segment(self, segment_id: int) -> None:
         with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT fts_rowid FROM audio_segments WHERE id = ?", (segment_id,)
+            ).fetchone()
             self._conn.execute("DELETE FROM audio_segments WHERE id = ?", (segment_id,))
-            self._conn.execute(
-                "DELETE FROM search_fts WHERE kind = 'audio' AND ref_id = ?", (segment_id,)
-            )
+            if row is not None and row["fts_rowid"] is not None:
+                self._conn.execute("DELETE FROM search_fts WHERE rowid = ?", (row["fts_rowid"],))
+            else:
+                self._conn.execute(
+                    "DELETE FROM search_fts WHERE kind = 'audio' AND ref_id = ?", (segment_id,)
+                )
+
+    def optimize(self) -> None:
+        """Daily SQLite maintenance: planner stats, passive WAL checkpoint, FTS5 merge."""
+        with self._lock:
+            self._conn.execute("PRAGMA optimize")
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            with self._conn:
+                self._conn.execute("INSERT INTO search_fts(search_fts) VALUES('optimize')")
 
     def last_phashes(self) -> dict[int, str]:
         with self._lock:

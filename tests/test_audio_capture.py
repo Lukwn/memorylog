@@ -66,9 +66,10 @@ def test_chunker_cuts_at_silence_and_keeps_timestamps():
     chunks = feed_all(chunker, signal) + [c for c in [chunker.flush()] if c]
     assert len(chunks) == 2
     first, second = chunks
-    assert abs(first.start_ts - (T0 + 1000)) <= 40
-    assert 3.0 <= first.duration_s <= 3.5
-    assert abs(second.start_ts - (T0 + 7000)) <= 40
+    # Includes 150 ms leading pre-roll before voice onset.
+    assert abs(first.start_ts - (T0 + 850)) <= 40
+    assert 3.0 <= first.duration_s <= 3.6
+    assert abs(second.start_ts - (T0 + 6850)) <= 40
 
 
 def test_chunker_max_length_and_short_noise_dropped():
@@ -117,8 +118,9 @@ def test_adaptive_gate_ignores_room_noise_but_keeps_speech():
     mic = Chunker(silence_rms=0.003, max_chunk_s=30, silence_gap_s=1.0, adaptive=True)
     chunks = feed_all(mic, signal) + [c for c in [mic.flush()] if c]
     assert len(chunks) == 1
-    assert abs(chunks[0].start_ts - (T0 + 20_000)) <= 100
-    assert 2.5 <= chunks[0].duration_s <= 3.6
+    # Starts ~150 ms before voice onset due to leading pre-roll.
+    assert abs(chunks[0].start_ts - (T0 + 19_850)) <= 100
+    assert 2.5 <= chunks[0].duration_s <= 3.7
     assert 0.009 <= mic.threshold <= 0.02
 
 
@@ -455,3 +457,179 @@ def test_pipeline_detects_device_change(tmp_path):
     run(p, clock, 50)  # 5 s: first check still "a"
     with pytest.raises(DeviceChanged):
         run(p, clock, 60)
+
+
+def test_chunker_resyncs_timestamps_after_loopback_gap():
+    """WASAPI loopback stops sending packets during silence, leaving leftover
+    fractional samples (< 480) in `_pending`. Resuming hours later must not
+    stamp new chunks with the old pre-silence timestamp."""
+    chunker = Chunker(silence_rms=0.01, max_chunk_s=30, silence_gap_s=1.0)
+    # 10 blocks of 100 ms = 16000 samples (16000 % 480 = 160 leftover samples).
+    first_audio = tone(440, 1.0, SR)
+    chunks = feed_all(chunker, first_audio, start_ts=T0)
+    flushed = chunker.flush()
+    if flushed:
+        chunks.append(flushed)
+    assert len(chunks) == 1
+
+    # Also test a short un-flushed burst (leaves leftover fractional samples without flush).
+    t_burst = T0 + 60_000
+    chunker.feed(tone(440, 0.1, SR, amp=0.001), t_burst + 100)  # 1600 samples -> 160 pending
+
+    # Resume 1 hour later: chunk timestamp must match T0 + 1h, not T0 or t_burst.
+    t_later = T0 + 3_600_000
+    later_chunks = feed_all(chunker, tone(440, 1.5, SR), start_ts=t_later)
+    last = chunker.flush()
+    if last:
+        later_chunks.append(last)
+    assert len(later_chunks) == 1
+    assert abs(later_chunks[0].start_ts - t_later) <= 50
+
+
+def test_chunker_preroll_preserves_quiet_onset():
+    """150 ms of quiet audio immediately before voice onset is preserved in the chunk."""
+    quiet_onset = tone(440, 0.15, SR, amp=0.005)  # below silence_rms=0.01
+    loud = tone(440, 1.0, SR, amp=0.3)
+    signal = np.concatenate([np.zeros(SR, dtype=np.float32), quiet_onset, loud])
+    chunker = Chunker(silence_rms=0.01, max_chunk_s=30, silence_gap_s=1.0)
+    chunks = feed_all(chunker, signal)
+    last = chunker.flush()
+    if last:
+        chunks.append(last)
+    assert len(chunks) == 1
+    # First 150 ms of the chunk contains the quiet onset rather than starting at full loud.
+    head_rms = float(np.sqrt(np.mean(chunks[0].samples[: int(0.12 * SR)] ** 2)))
+    assert 0.001 < head_rms < 0.01
+
+
+def test_highpass_attenuates_rumble_on_mic_without_touching_system():
+    from memorylog.audio.resample import HighPassFilter
+
+    hp = HighPassFilter(100.0, SR)
+    rumble = tone(30, 1.0, SR, amp=0.2)
+    voice = tone(500, 1.0, SR, amp=0.2)
+    rumble_out = hp.process(rumble)
+    hp.reset()
+    voice_out = hp.process(voice)
+    # 30 Hz rumble is heavily attenuated; 500 Hz speech passes nearly intact.
+    assert np.sqrt(np.mean(rumble_out[SR // 4 :] ** 2)) < 0.06
+    assert np.sqrt(np.mean(voice_out[SR // 4 :] ** 2)) > 0.13
+
+    # System chunker (adaptive=False) does NOT enable high-pass; mic (adaptive=True) does.
+    sys_c = Chunker(silence_rms=0.01, max_chunk_s=30, silence_gap_s=1.0, adaptive=False)
+    mic_c = Chunker(silence_rms=0.01, max_chunk_s=30, silence_gap_s=1.0, adaptive=True)
+    assert sys_c._highpass is None and mic_c._highpass is not None
+
+
+def test_pipeline_drains_queued_packets_in_one_step(tmp_path):
+    """When a silent peer blocks capture, a queued source drains all accumulated
+    packets in a single step instead of falling behind and dropping mic audio."""
+    blocks = speech_blocks(1.0)  # 10 packets of 100 ms
+
+    class QueuedSource(FakeSource):
+        def read_nowait(self):
+            return self.blocks.pop(0) if self.blocks else None
+
+    src = QueuedSource(blocks)
+    spool = Spool(tmp_path / "spool")
+    p = AudioPipeline("mic", AudioConfig(silence_rms=0.01), spool, lambda _: src, lambda: True)
+    p.open()
+    p.step()
+    assert src.blocks == []  # all 10 queued packets drained in one step
+
+
+def test_pipeline_flushes_mic_on_meeting_end_but_drops_on_pause(tmp_path):
+    """Meeting end flushes trailing mic speech; pause/lock drops buffered audio."""
+    spool = Spool(tmp_path / "spool")
+    cfg = AudioConfig(silence_rms=0.01, silence_gap_s=1.0)
+
+    # Case 1: meeting ends (system stays allowed -> flush_on_release=True)
+    mic = AudioPipeline(
+        "mic",
+        cfg,
+        spool,
+        lambda _: FakeSource(speech_blocks(1.2)),
+        lambda: True,
+        flush_on_release=lambda: True,
+    )
+    mic.open()
+    for _ in range(12):
+        mic.step()
+    assert spool.pending_keys() == []  # still buffered (no silence gap yet)
+    mic.release(flush=mic.should_flush_on_release())
+    assert len(spool.pending_keys()) == 1  # trailing speech preserved
+
+    # Case 2: paused/locked (flush_on_release=False) -> privacy drop
+    spool2 = Spool(tmp_path / "spool2")
+    mic2 = AudioPipeline(
+        "mic",
+        cfg,
+        spool2,
+        lambda _: FakeSource(speech_blocks(1.2)),
+        lambda: True,
+        flush_on_release=lambda: False,
+    )
+    mic2.open()
+    for _ in range(12):
+        mic2.step()
+    mic2.release(flush=mic2.should_flush_on_release())
+    assert spool2.pending_keys() == []  # dropped on pause/lock
+
+
+def test_attribute_process_false_still_enforces_exclusions(tmp_path, monkeypatch):
+    from memorylog.audio.attribution import PEAK_THRESHOLD
+    from memorylog.audio.service import AudioService
+    from memorylog.config import Settings
+
+    assert PEAK_THRESHOLD <= 0.003
+
+    # Unit check on AudioPipeline with store_process=False
+    matcher = ExclusionMatcher(ExclusionConfig(processes=["spotify.exe"]))
+    spool = Spool(tmp_path / "spool")
+    clock_state = {"t": T0}
+
+    def run_case(sounding):
+        src = FakeSource(speech_blocks(1.5))
+        p = AudioPipeline(
+            "system",
+            AudioConfig(silence_rms=0.01),
+            spool,
+            lambda _: src,
+            lambda: True,
+            attribution=Attribution(matcher),
+            sampler_factory=lambda: FakeSampler(sounding),
+            clock=lambda: clock_state["t"],
+            store_process=False,
+        )
+        p.open()
+        run(p, clock_state, 35)
+        return p
+
+    p_excl = run_case(["Spotify.exe"])
+    assert p_excl.dropped_excluded == 1
+    assert spool.pending_keys() == []
+
+    p_ok = run_case(["ms-teams.exe"])
+    assert p_ok.written == 1
+    key = spool.pending_keys()[0]
+    assert spool.read_meta(key).source_process is None  # omitted when attribute_process=False
+
+    # Service wiring check: AudioService creates Attribution even when attribute_process=False
+    settings = Settings(
+        audio=AudioConfig(
+            enabled=True, capture_system=True, capture_mic=False, attribute_process=False
+        ),
+        exclusions=ExclusionConfig(processes=["spotify.exe"]),
+    )
+    settings.storage.data_dir = tmp_path / "data"
+    settings.paths.ensure()
+    monkeypatch.setattr("memorylog.audio.models.is_present", lambda *a: True)
+    monkeypatch.setattr("memorylog.audio.service.run_capture", lambda *a, **kw: None)
+    svc = AudioService(settings, None, tmp_path / "config.toml", allowed=lambda _: True)
+    svc.start()
+    try:
+        assert len(svc.pipelines) == 1
+        assert svc.pipelines[0]._attribution is not None
+        assert svc.pipelines[0]._store_process is False
+    finally:
+        svc.stop()

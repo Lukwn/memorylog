@@ -22,6 +22,8 @@ from memorylog.timeutil import now_ms
 log = logging.getLogger(__name__)
 
 _READ_TIMEOUT_S = 0.5
+_MULTI_READ_TIMEOUT_S = 0.1
+_MAX_DRAIN_PACKETS = 64
 _DEVICE_CHECK_MS = 5000
 _ATTRIBUTION_MS = 1000
 
@@ -107,6 +109,14 @@ class WasapiSource:
             return None
         return to_mono(np.frombuffer(data, dtype=np.float32), self._channels), ts
 
+    def read_nowait(self) -> tuple[np.ndarray, int] | None:
+        """Non-blocking read to drain backlogged packets in one capture step."""
+        try:
+            data, ts = self._queue.get_nowait()
+        except queue.Empty:
+            return None
+        return to_mono(np.frombuffer(data, dtype=np.float32), self._channels), ts
+
     def close(self) -> None:
         with _PA_LOCK:
             self._stream.stop_stream()
@@ -150,6 +160,8 @@ class AudioPipeline:
         sampler_factory: Callable[[], PeakSampler] | None = None,
         device_id: Callable[[str], str | None] | None = None,
         clock: Callable[[], int] = now_ms,
+        store_process: bool = True,
+        flush_on_release: Callable[[], bool] | None = None,
     ) -> None:
         self.kind = kind
         self._cfg = cfg
@@ -160,6 +172,8 @@ class AudioPipeline:
         self._sampler_factory = sampler_factory
         self._device_id = device_id
         self._clock = clock
+        self._store_process = store_process
+        self._flush_on_release = flush_on_release
         self._source: AudioSource | None = None
         self._sampler: PeakSampler | None = None
         self._resampler: Resampler | None = None
@@ -178,6 +192,7 @@ class AudioPipeline:
             c.silence_gap_s,
             adaptive=self.kind == "mic",
             noise_factor=c.mic_noise_factor,
+            highpass=self.kind == "mic",
         )
 
     @property
@@ -209,9 +224,22 @@ class AudioPipeline:
     def allowed(self) -> bool:
         return self._allowed()
 
-    def release(self) -> None:
-        """Pause/lock: drop what is buffered and close the device, so Windows no
-        longer shows the microphone as in use."""
+    def should_flush_on_release(self, peers_allowed: dict[str, bool] | None = None) -> bool:
+        """Flush buffered mic speech when a meeting ends, but drop when paused or locked."""
+        if self._flush_on_release is not None:
+            return bool(self._flush_on_release())
+        return self.kind == "mic" and bool(peers_allowed and peers_allowed.get("system"))
+
+    def release(self, *, flush: bool = False) -> None:
+        """Close the device when capture stops (pause, lock, or meeting end).
+
+        On pause/lock (`flush=False`), buffered audio is dropped per privacy rules.
+        On meeting end (`flush=True`), trailing speech is flushed before closing.
+        """
+        if flush:
+            chunk = self.chunker.flush()
+            if chunk is not None:
+                self._emit(chunk)
         self.chunker.reset()
         self._close_source()
 
@@ -233,14 +261,22 @@ class AudioPipeline:
         """One read iteration. Raises DeviceChanged when the default device switches."""
         assert self._source is not None and self._resampler is not None
         item = self._source.read(timeout)
+        items = [item] if item is not None else []
+        read_nowait = getattr(self._source, "read_nowait", None)
+        if read_nowait is not None:
+            while len(items) < _MAX_DRAIN_PACKETS:
+                extra = read_nowait()
+                if extra is None:
+                    break
+                items.append(extra)
         now = self._clock()
         if not self._allowed():
             self.chunker.reset()
             return
-        if item is not None:
-            mono, ts = item
-            for chunk in self.chunker.feed(self._resampler.process(mono), ts):
-                self._emit(chunk)
+        if items:
+            for mono, ts in items:
+                for chunk in self.chunker.feed(self._resampler.process(mono), ts):
+                    self._emit(chunk)
         elif now - self.chunker.last_loud_ts > self._cfg.silence_gap_s * 1000:
             # WASAPI loopback delivers no packets when nothing plays: close the chunk here.
             chunk = self.chunker.flush()
@@ -273,6 +309,8 @@ class AudioPipeline:
             self.dropped_excluded += 1
             log.info("audio chunk dropped: an excluded application was playing")
             return
+        if not self._store_process:
+            process = None
         meta = ChunkMeta(
             key=make_key(self.kind, chunk.start_ts),
             start_ts=chunk.start_ts,
@@ -339,7 +377,7 @@ def run_capture(
                 allowed = {p.kind: p.allowed() for p in pipelines}
                 for p in pipelines:
                     if p.opened and not allowed[p.kind]:
-                        p.release()
+                        p.release(flush=p.should_flush_on_release(allowed))
                         log.info("audio %s released", p.kind)
                 now = time.monotonic()
                 for p in pipelines:
@@ -373,9 +411,14 @@ def run_capture(
                 if not active:
                     stop.wait(0.5)
                     continue
+                step_timeout = (
+                    _READ_TIMEOUT_S
+                    if len(active) == 1
+                    else min(_MULTI_READ_TIMEOUT_S, _READ_TIMEOUT_S / len(active))
+                )
                 for p in active:
                     try:
-                        p.step(_READ_TIMEOUT_S / len(active))
+                        p.step(step_timeout)
                     except DeviceChanged:
                         raise
                     except Exception as exc:

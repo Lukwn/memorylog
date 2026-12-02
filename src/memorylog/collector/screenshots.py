@@ -47,11 +47,28 @@ class MssGrabber:
         self._sct.close()
 
 
+def _intersection_area(a: Rect, b: Rect) -> int:
+    x = min(a.left + a.width, b.left + b.width) - max(a.left, b.left)
+    y = min(a.top + a.height, b.top + b.height) - max(a.top, b.top)
+    return x * y if x > 0 and y > 0 else 0
+
+
 def pick_monitor(monitors: list[Rect], window_monitor: Rect | None) -> int:
+    if not monitors:
+        return 0
     if window_monitor is not None:
         for i, m in enumerate(monitors, start=1):
             if (m.left, m.top) == (window_monitor.left, window_monitor.top):
                 return i
+        best_idx = 0
+        best_area = 0
+        for i, m in enumerate(monitors, start=1):
+            area = _intersection_area(m, window_monitor)
+            if area > best_area:
+                best_area = area
+                best_idx = i
+        if best_idx:
+            return best_idx
     return 1
 
 
@@ -115,12 +132,13 @@ def capture_monitors(
     ts: int,
     session_id: int | None,
     still_valid: Callable[[], bool],
+    allowed_monitors_after: Callable[[], set[int]] | None = None,
 ) -> int:
     """Grab every monitor, re-check `still_valid`, then save.
 
     The re-check after grabbing closes the race where an excluded window comes
-    to the foreground between the pre-check and the grab. A failing monitor is
-    logged and skipped.
+    to the foreground (or appears on another monitor) between the pre-check and
+    the grab. A failing monitor is logged and skipped.
     """
     images: dict[int, Image.Image] = {}
     for m in monitors:
@@ -130,8 +148,11 @@ def capture_monitors(
             log.warning("screenshot grab failed on monitor %d: %s", m, describe_error(exc))
     if not images or not still_valid():
         return 0
+    allowed = allowed_monitors_after() if allowed_monitors_after is not None else None
     saved = 0
     for m, img in images.items():
+        if allowed is not None and m not in allowed:
+            continue
         try:
             if writer.save(img, m, ts, session_id) is not None:
                 saved += 1

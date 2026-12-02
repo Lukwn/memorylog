@@ -25,10 +25,11 @@ const FOCUS = {
 };
 
 const params = new URLSearchParams(location.search);
+const initialTab = params.get("tab");
 const state = {
   date: params.get("date") || new Date().toLocaleDateString("sv-SE"),
   focusTs: params.get("ts") ? Number(params.get("ts")) : null,
-  list: "blocks",
+  list: initialTab === "audio" ? "audio" : "blocks",
   range: "workday",
   data: null,
   view: null,
@@ -147,17 +148,23 @@ function workGroups(data) {
 function saveUrl() {
   const p = new URLSearchParams({ date: state.date });
   if (state.cursor) p.set("ts", state.cursor);
+  if (state.list === "audio") p.set("tab", "audio");
   history.replaceState(null, "", `/day?${p}`);
+}
+
+function navigateDate(newDate) {
+  state.date = newDate;
+  state.view = null;
+  state.cursor = null;
+  document.getElementById("detail").hidden = true;
+  saveUrl();
+  load();
 }
 
 function shiftDate(days) {
   const d = new Date(`${state.date}T12:00:00`);
   d.setDate(d.getDate() + days);
-  state.date = d.toLocaleDateString("sv-SE");
-  state.view = null;
-  state.cursor = null;
-  document.getElementById("detail").hidden = true;
-  load();
+  navigateDate(d.toLocaleDateString("sv-SE"));
 }
 
 async function load(background = false) {
@@ -174,6 +181,9 @@ async function load(background = false) {
       showDetail(state.focusTs);
       state.focusTs = null;
     }
+  } else if (background && (state.range === "workday" || state.range === "lasthour")) {
+    // Extend the visible right edge when today auto-refreshes in dynamic range modes.
+    setRange(state.range, false);
   }
   render();
 }
@@ -198,11 +208,31 @@ function setRange(name, redraw = true) {
 // --- chart ------------------------------------------------------------------------
 
 let tips = [];
+let lastTipId = null;
+let lastTipPos = { x: 0, y: 0 };
+let chartMeta = null;
 
 function addTip(node, info) {
   node.setAttribute("data-tip", tips.length);
   tips.push(info);
   return node;
+}
+
+function updateCursorLine() {
+  if (!chartMeta) return;
+  const { svg, x, vs, ve, height } = chartMeta;
+  const existing = svg.querySelector("line.cursor");
+  if (state.cursor && state.cursor >= vs && state.cursor <= ve) {
+    const cx = x(state.cursor);
+    if (existing) {
+      existing.setAttribute("x1", cx);
+      existing.setAttribute("x2", cx);
+    } else {
+      svg.append(svgEl("line", { x1: cx, x2: cx, y1: AXIS_H - 4, y2: height, class: "cursor" }));
+    }
+  } else if (existing) {
+    existing.remove();
+  }
 }
 
 function tickStep(spanMs) {
@@ -218,6 +248,7 @@ function render() {
   const [vs, ve] = state.view;
   document.getElementById("range").textContent = `${hhmm(vs)} – ${hhmm(ve)} (${duration(ve - vs)})`;
   tips = [];
+  lastTipId = null;
   renderSummary();
   renderChart(vs, ve);
   renderHours(vs, ve);
@@ -320,12 +351,12 @@ function renderChart(vs, ve) {
   for (const s of derived.shots) {
     if (s.ts < vs || s.ts > ve) continue;
     const px = x(s.ts);
-    svg.append(svgEl("line", { x1: px, x2: px, y1: shotRow.y, y2: shotRow.y + shotRow.h, class: `shot${s.ocr === "done" ? " ocr" : ""}` }));
+    const hasOcr = s.has_ocr || s.ocr === "done" || s.ocr === "same";
+    svg.append(svgEl("line", { x1: px, x2: px, y1: shotRow.y, y2: shotRow.y + shotRow.h, class: `shot${hasOcr ? " ocr" : ""}` }));
   }
 
-  if (state.cursor && state.cursor >= vs && state.cursor <= ve) {
-    svg.append(svgEl("line", { x1: x(state.cursor), x2: x(state.cursor), y1: AXIS_H - 4, y2: height, class: "cursor" }));
-  }
+  chartMeta = { svg, x, vs, ve, height };
+  updateCursorLine();
   attachInteractions(svg, tsAt, height);
   chart.replaceChildren(svg);
 }
@@ -379,43 +410,74 @@ function renderHours(vs, ve) {
 
 function nearestShot(t1, t2) {
   const shots = state.derived.shots;
-  let best = null;
-  for (const s of shots) {
-    if (s.ts < t1) continue;
-    if (s.ts > t2) break;
-    best = s;
-    if (s.ts >= (t1 + t2) / 2) break;
+  if (!shots.length) return null;
+  // Binary search for the first screenshot at or after t1.
+  let lo = 0;
+  let hi = shots.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (shots[mid].ts < t1) lo = mid + 1;
+    else hi = mid;
   }
-  return best;
+  if (lo >= shots.length || shots[lo].ts > t2) return null;
+  // Binary search for the screenshot closest to the midpoint within [t1, t2].
+  const target = (t1 + t2) / 2;
+  let left = lo;
+  let right = shots.length - 1;
+  while (left < right) {
+    const mid = (left + right) >> 1;
+    if (shots[mid].ts < target) left = mid + 1;
+    else right = mid;
+  }
+  const cand = shots[left].ts <= t2 ? shots[left] : null;
+  const prev = left > lo ? shots[left - 1] : null;
+  if (!cand) return prev;
+  if (!prev) return cand;
+  return Math.abs(prev.ts - target) <= Math.abs(cand.ts - target) ? prev : cand;
+}
+
+function positionTip(clientX, clientY) {
+  const pad = 14;
+  const w = tooltip.offsetWidth;
+  const h = tooltip.offsetHeight;
+  let left = clientX + pad;
+  let top = clientY + pad;
+  if (left + w > window.innerWidth - 8) left = clientX - w - pad;
+  if (top + h > window.innerHeight - 8) top = clientY - h - pad;
+  tooltip.style.left = `${Math.max(4, left)}px`;
+  tooltip.style.top = `${Math.max(4, top)}px`;
 }
 
 function onTipMove(ev) {
   const id = ev.target.getAttribute && ev.target.getAttribute("data-tip");
   if (id === null || id === undefined || tips[id] === undefined) return hideTip();
-  const info = tips[id];
-  const children = [el("strong", { text: info.title })];
-  if (info.start !== undefined) {
-    children.push(el("div", { class: "muted", text: `${hhmm(info.start)}–${hhmm(info.end)} · ${duration(info.end - info.start)}` }));
+  lastTipPos = { x: ev.clientX, y: ev.clientY };
+  if (id !== lastTipId) {
+    lastTipId = id;
+    const info = tips[id];
+    const children = [el("strong", { text: info.title })];
+    if (info.start !== undefined) {
+      children.push(el("div", { class: "muted", text: `${hhmm(info.start)}–${hhmm(info.end)} · ${duration(info.end - info.start)}` }));
+    }
+    if (info.sub) children.push(el("div", { class: "tip-sub", text: info.sub.length > 300 ? info.sub.slice(0, 299) + "…" : info.sub }));
+    if (info.shot) {
+      const s = nearestShot(info.start, info.end);
+      if (s) {
+        const img = el("img", { src: `/shot/${s.id}`, alt: "", class: "tip-img" });
+        img.addEventListener("load", () => {
+          if (!tooltip.hidden && lastTipId === id) positionTip(lastTipPos.x, lastTipPos.y);
+        });
+        children.push(img);
+      }
+    }
+    tooltip.replaceChildren(...children);
   }
-  if (info.sub) children.push(el("div", { class: "tip-sub", text: info.sub.length > 300 ? info.sub.slice(0, 299) + "…" : info.sub }));
-  if (info.shot) {
-    const s = nearestShot(info.start, info.end);
-    if (s) children.push(el("img", { src: `/shot/${s.id}`, alt: "", class: "tip-img" }));
-  }
-  tooltip.replaceChildren(...children);
   tooltip.hidden = false;
-  const pad = 14;
-  const w = tooltip.offsetWidth;
-  const h = tooltip.offsetHeight;
-  let left = ev.clientX + pad;
-  let top = ev.clientY + pad;
-  if (left + w > window.innerWidth - 8) left = ev.clientX - w - pad;
-  if (top + h > window.innerHeight - 8) top = ev.clientY - h - pad;
-  tooltip.style.left = `${Math.max(4, left)}px`;
-  tooltip.style.top = `${Math.max(4, top)}px`;
+  positionTip(ev.clientX, ev.clientY);
 }
 
 function hideTip() {
+  lastTipId = null;
   tooltip.hidden = true;
 }
 
@@ -522,7 +584,7 @@ function renderList(vs, ve) {
       continue;
     }
     if (g.type === "meeting") {
-      box.append(el("div", { class: "group meeting-row", onclick: () => showDetail(g.start + 60000) },
+      box.append(el("div", { class: "group meeting-row", onclick: () => showDetail(Math.round((g.start + g.end) / 2)) },
         el("span", { class: "time", text: time }), el("span", { class: "dur", text: dur }),
         el("span", { text: `📞 Reunión (${g.app})` })));
       continue;
@@ -558,17 +620,69 @@ function renderTranscript(box, vs, ve) {
 
 // --- detail ---------------------------------------------------------------------
 
+function renderQuickExclusions(session) {
+  const actions = document.getElementById("detail-actions");
+  if (!actions) return;
+  actions.replaceChildren();
+  if (!session || session.state !== "active" || !session.process) {
+    actions.hidden = true;
+    return;
+  }
+  const proc = session.process;
+  const feedback = el("span", { class: "action-feedback", role: "status" });
+
+  function makeBtn(label, mode) {
+    const btn = el("button", { type: "button", class: "btn-subtle", text: label });
+    btn.addEventListener("click", async () => {
+      btn.disabled = true;
+      feedback.textContent = "Guardando…";
+      feedback.className = "action-feedback muted";
+      try {
+        const { status, body } = await api("/api/exclusions/quick", {
+          method: "POST",
+          body: JSON.stringify({ process: proc, mode }),
+        });
+        if (status === 200 && body.ok) {
+          feedback.textContent = body.added
+            ? `«${prettyApp(proc)}» añadido a exclusiones; el colector lo aplicará en ~10 s.`
+            : `«${prettyApp(proc)}» ya estaba en esa lista de exclusiones.`;
+          feedback.className = "action-feedback ok";
+        } else {
+          btn.disabled = false;
+          feedback.textContent = body.detail || "No se pudo guardar.";
+          feedback.className = "action-feedback fail";
+        }
+      } catch (e) {
+        btn.disabled = false;
+        feedback.textContent = e.message || "Error al guardar.";
+        feedback.className = "action-feedback fail";
+      }
+    });
+    return btn;
+  }
+
+  actions.append(
+    el("span", { class: "muted", text: `Privacidad (${prettyApp(proc)}):` }),
+    makeBtn("Sin capturas para esta app", "screen"),
+    makeBtn("Excluir app", "full"),
+    feedback
+  );
+  actions.hidden = false;
+}
+
 async function showDetail(ts) {
   state.cursor = ts;
   saveUrl();
-  render();
+  updateCursorLine();
   const { body } = await api(`/api/detail?ts=${ts}`);
+  if (state.cursor !== ts) return;
   const panel = document.getElementById("detail");
   panel.hidden = false;
   document.getElementById("detail-time").textContent = body.time;
   const s = body.session;
   document.getElementById("detail-window").textContent = !s ? "Sin datos de ventana"
     : s.state === "active" ? `${prettyApp(s.process)}${s.title ? " — " + s.title : ""}` : STATE_LABELS[s.state] || s.state;
+  renderQuickExclusions(s);
   const fig = document.getElementById("detail-shot");
   fig.replaceChildren();
   if (body.shot && body.shot.url) {
@@ -592,37 +706,40 @@ async function showDetail(ts) {
   panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+function closeDetail() {
+  document.getElementById("detail").hidden = true;
+  state.cursor = null;
+  saveUrl();
+  updateCursorLine();
+}
+
 // --- wiring -----------------------------------------------------------------------
 
 document.getElementById("prev").addEventListener("click", () => shiftDate(-1));
 document.getElementById("next").addEventListener("click", () => shiftDate(1));
-document.getElementById("today").addEventListener("click", () => {
-  state.date = new Date().toLocaleDateString("sv-SE");
-  state.view = null;
-  load();
-});
+document.getElementById("today").addEventListener("click", () => navigateDate(new Date().toLocaleDateString("sv-SE")));
 dateInput.addEventListener("change", () => {
   if (!dateInput.value) return;
-  state.date = dateInput.value;
-  state.view = null;
-  load();
+  navigateDate(dateInput.value);
 });
 document.querySelectorAll("[data-range]").forEach((b) => b.addEventListener("click", () => setRange(b.dataset.range)));
-document.querySelectorAll("[data-list]").forEach((b) => b.addEventListener("click", () => { state.list = b.dataset.list; render(); }));
-document.getElementById("detail-close").addEventListener("click", () => {
-  document.getElementById("detail").hidden = true;
-  state.cursor = null;
+document.querySelectorAll("[data-list]").forEach((b) => b.addEventListener("click", () => {
+  state.list = b.dataset.list;
   saveUrl();
   render();
-});
+}));
+document.getElementById("detail-close").addEventListener("click", closeDetail);
 document.addEventListener("keydown", (ev) => {
-  if (ev.target.closest("input, select, textarea") || !state.data) return;
+  if (ev.target.closest("input, select, textarea") || !state.data || !state.view) return;
   const [vs, ve] = state.view;
   if (ev.key === "ArrowLeft") shiftDate(-1);
   else if (ev.key === "ArrowRight") shiftDate(1);
   else if (ev.key === "+" || ev.key === "=") zoomAround((vs + ve) / 2, 0.7);
   else if (ev.key === "-") zoomAround((vs + ve) / 2, 1.4);
-  else if (ev.key === "Escape") setRange("workday");
+  else if (ev.key === "Escape") {
+    if (!document.getElementById("detail").hidden) closeDetail();
+    else setRange("workday");
+  }
   else return;
   ev.preventDefault();
 });

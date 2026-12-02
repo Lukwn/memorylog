@@ -17,10 +17,12 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
+from tomlkit.exceptions import TOMLKitError
 
 from memorylog.audio.spool import Spool
-from memorylog.config import Settings, load_settings
+from memorylog.config import Settings
 from memorylog.db.queries import Reader
+from memorylog.db.schema import connect as connect_db
 from memorylog.logging_setup import describe_error
 from memorylog.mcp_server import _fts_query
 from memorylog.timeline import (
@@ -38,12 +40,76 @@ log = logging.getLogger(__name__)
 
 HERE = Path(__file__).parent
 KINDS = {"all": None, "title": ("title",), "audio": ("audio",), "ocr": ("ocr",)}
-# Measured real-time factor of Whisper small/int8 on the i7-8565U, by thread count
-# (README "Hilos del transcriptor"); used only for the status page's estimate.
-RTF_BY_THREADS = {1: 0.64, 2: 0.48, 3: 0.43, 4: 0.39}
+# Measured real-time factors (cpu/int8, beam_size=5) by model and CPU thread count,
+# including i7-1355U benchmarks (small / medium / large-v3-turbo); used only for status ETA.
+RTF_BY_MODEL: dict[str, dict[int, float]] = {
+    "tiny": {1: 0.25, 2: 0.18, 4: 0.14, 6: 0.12, 8: 0.10},
+    "base": {1: 0.40, 2: 0.30, 4: 0.24, 6: 0.20, 8: 0.17},
+    "small": {1: 0.64, 2: 0.48, 3: 0.43, 4: 0.39, 6: 0.37, 8: 0.35},
+    "medium": {1: 2.80, 2: 2.10, 4: 1.48, 6: 1.15, 8: 0.98},
+    "large-v3-turbo": {1: 2.40, 2: 1.80, 4: 1.38, 6: 0.89, 8: 0.75},
+    "large-v3": {1: 4.50, 2: 3.40, 4: 2.40, 6: 1.80, 8: 1.45},
+}
+RTF_BY_THREADS = RTF_BY_MODEL["small"]
 
-
+_MAX_TS_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z
 WEEK_BIN_MS = 5 * 60_000
+
+
+def estimate_rtf(model: str, threads: int) -> float:
+    """Estimate Whisper real-time factor for `model` at `threads` CPU threads."""
+    name = (model or "").strip().lower()
+    curve = RTF_BY_MODEL.get(name)
+    if curve is None:
+        if "turbo" in name:
+            curve = RTF_BY_MODEL["large-v3-turbo"]
+        elif "large" in name:
+            curve = RTF_BY_MODEL["large-v3"]
+        elif "medium" in name:
+            curve = RTF_BY_MODEL["medium"]
+        elif "base" in name:
+            curve = RTF_BY_MODEL["base"]
+        elif "tiny" in name:
+            curve = RTF_BY_MODEL["tiny"]
+        else:
+            curve = RTF_BY_THREADS
+    if threads in curve:
+        return curve[threads]
+    keys = sorted(curve)
+    if threads <= keys[0]:
+        return curve[keys[0]]
+    if threads >= keys[-1]:
+        return curve[keys[-1]]
+    for lo, hi in zip(keys, keys[1:], strict=False):
+        if lo < threads < hi:
+            ratio = (threads - lo) / (hi - lo)
+            return round(curve[lo] + (curve[hi] - curve[lo]) * ratio, 3)
+    return curve[keys[-1]]
+
+
+def _day_shots(db_path: Path, start: int, end: int) -> list[dict]:
+    """Fetch screenshot metadata for a day without loading multi-KB ocr_text blobs."""
+    conn = connect_db(db_path, readonly=True)
+    try:
+        has_ocr = conn.execute("PRAGMA user_version").fetchone()[0] >= 3
+        state_col = "ocr_state" if has_ocr else "'none'"
+        rows = conn.execute(
+            f"SELECT id, ts, monitor, {state_col} AS ocr_state FROM screenshots"
+            " WHERE ts >= ? AND ts < ? AND file_path IS NOT NULL ORDER BY ts, id",
+            (start, end),
+        ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "ts": r["ts"],
+                "monitor": r["monitor"],
+                "ocr": r["ocr_state"],
+                "has_ocr": r["ocr_state"] in ("done", "same"),
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
 
 
 def day_bins(sessions, day_start: int, bin_ms: int) -> list[list]:
@@ -95,7 +161,11 @@ def create_app(
     security.install(app, token, csrf, allowed_hosts, idle)
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
+    app.state.settings = settings
     paths = settings.paths
+
+    def current_settings() -> Settings:
+        return app.state.settings
 
     def reader() -> Reader:
         if not paths.db.exists():
@@ -158,8 +228,9 @@ def create_app(
                 "awaiting_ingest": 0,
             }
         )
-        audio_cfg = settings.audio
-        rtf = RTF_BY_THREADS.get(audio_cfg.cpu_threads, 0.5)
+        live = current_settings()
+        audio_cfg = live.audio
+        rtf = estimate_rtf(audio_cfg.model, audio_cfg.cpu_threads)
         meeting_app = None
         if audio_cfg.capture_mic and audio_cfg.mic_mode == "meetings":
             try:
@@ -191,26 +262,26 @@ def create_app(
                 "eta_seconds": round(spool["pending_seconds"] * rtf),
                 **audio_db,
             },
-            "ocr": {"enabled": settings.ocr.enabled, **ocr},
+            "ocr": {"enabled": live.ocr.enabled, **ocr},
         }
 
     @app.get("/api/day")
     def api_day(day: str | None = Query(None, alias="date")):
         try:
             d = date.fromisoformat(day) if day else date.today()
-        except ValueError:
+            start, end = day_bounds(d)
+        except (ValueError, OSError, OverflowError):
             raise HTTPException(400, "Fecha no válida") from None
-        start, end = day_bounds(d)
         shown_end = min(end, max(start, now_ms()))
         r = reader()
         try:
             sessions = clip(r.sessions_between(start, end), start, shown_end)
             audio = r.audio_between(start, end)
-            shots = r.screenshots_between(start, end)
             meetings = r.meetings_between(start, end)
         finally:
             r.close()
-        cfg = settings.timeline
+        shots = _day_shots(paths.db, start, end)
+        cfg = current_settings().timeline
         blocks = []
         for b in build_blocks(sessions, 0):
             blocks.append(
@@ -240,11 +311,7 @@ def create_app(
                 }
                 for s in merge_audio(audio, TRANSCRIPT_MERGE_GAP_MS)
             ],
-            "shots": [
-                {"id": s.id, "ts": s.ts, "monitor": s.monitor, "ocr": s.ocr_state}
-                for s in shots
-                if s.file_path
-            ],
+            "shots": shots,
             "app_totals": sorted(app_totals.items(), key=lambda kv: kv[1], reverse=True),
             "state_totals": state_totals,
             "meetings": [
@@ -258,16 +325,16 @@ def create_app(
         """Seven days from the Monday of `start`, binned for an overview."""
         try:
             base = date.fromisoformat(start) if start else date.today()
-        except ValueError:
+            monday = base - timedelta(days=base.weekday())
+            bounds = [day_bounds(monday + timedelta(days=i)) for i in range(7)]
+        except (ValueError, OSError, OverflowError):
             raise HTTPException(400, "Fecha no válida") from None
-        monday = base - timedelta(days=base.weekday())
         now = now_ms()
         days = []
         r = reader()
         try:
-            for i in range(7):
+            for i, (d_start, d_end) in enumerate(bounds):
                 d = monday + timedelta(days=i)
-                d_start, d_end = day_bounds(d)
                 shown_end = min(d_end, max(d_start, now))
                 sessions = clip(r.sessions_between(d_start, d_end), d_start, shown_end)
                 meetings = r.meetings_between(d_start, d_end)
@@ -283,7 +350,7 @@ def create_app(
                         "active_ms": state_totals.get("active", 0),
                         "app_totals": sorted(
                             app_totals.items(), key=lambda kv: kv[1], reverse=True
-                        )[:5],
+                        ),
                         "meetings": [
                             {"start": m.start_ts, "end": m.end_ts, "app": m.app} for m in meetings
                         ],
@@ -298,11 +365,18 @@ def create_app(
         return page(request, "week.html")
 
     @app.get("/api/detail")
-    def api_detail(ts: int):
+    def api_detail(ts: str):
+        try:
+            ts_int = int(ts)
+            if ts_int < 0 or ts_int > _MAX_TS_MS:
+                raise ValueError("out of range")
+            time_str = f"{to_local(ts_int):%H:%M:%S}"
+        except (ValueError, OSError, OverflowError):
+            raise HTTPException(400, "Instante no válido") from None
         r = reader()
         try:
-            session = r.session_at(ts)
-            shot = r.screenshot_at(ts)
+            session = r.session_at(ts_int)
+            shot = r.screenshot_at(ts_int)
             ocr_text, ocr_note = None, None
             if shot is not None:
                 if shot.ocr_state == "done":
@@ -311,13 +385,15 @@ def create_app(
                     ocr_text, ocr_note = r.last_text_before(shot), "igual que la captura anterior"
                 elif shot.ocr_state in ("pending", "none"):
                     ocr_note = "sin OCR" if shot.ocr_state == "none" else "OCR pendiente"
-            audio = merge_audio(r.audio_between(ts - 60_000, ts + 60_000), TRANSCRIPT_MERGE_GAP_MS)
+            audio = merge_audio(
+                r.audio_between(ts_int - 60_000, ts_int + 60_000), TRANSCRIPT_MERGE_GAP_MS
+            )
         finally:
             r.close()
         has_file = bool(shot and shot.file_path and (paths.root / shot.file_path).is_file())
         return {
-            "ts": ts,
-            "time": f"{to_local(ts):%H:%M:%S}",
+            "ts": ts_int,
+            "time": time_str,
             "session": None
             if session is None
             else {
@@ -355,18 +431,25 @@ def create_app(
         path = (paths.root / shot.file_path).resolve()
         if not path.is_relative_to(base) or not path.is_file():
             raise HTTPException(404)
-        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private"})
+        return FileResponse(
+            path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"}
+        )
 
     @app.get("/api/search")
     def api_search(q: str, kind: str = "all", start: str | None = None, end: str | None = None):
         if kind not in KINDS:
             raise HTTPException(400, "Tipo no válido")
+        try:
+            start_ts = parse_time(start) if start else None
+            end_ts = parse_time(end, is_end=True) if end else None
+        except (ValueError, OSError, OverflowError):
+            raise HTTPException(400, "Fecha no válida") from None
         r = reader()
         try:
             hits = r.search(
                 _fts_query(q),
-                parse_time(start) if start else None,
-                parse_time(end, is_end=True) if end else None,
+                start_ts,
+                end_ts,
                 limit=200,
                 kinds=KINDS[kind],
             )
@@ -398,16 +481,22 @@ def create_app(
 
     @app.get("/api/settings")
     def api_settings_get():
-        current = load_settings(config_path, create=False)
-        return {"sections": settings_io.describe(current), "path": str(config_path)}
+        sections, warning = settings_io.describe_file(config_path)
+        payload: dict = {"sections": sections, "path": str(config_path)}
+        if warning is not None:
+            payload["warning"] = warning
+        return payload
 
     @app.post("/api/settings")
     async def api_settings_post(request: Request):
-        changes = await request.json()
-        if not isinstance(changes, dict):
-            raise HTTPException(400)
         try:
-            settings_io.save(config_path, changes)
+            changes = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(changes, dict):
+            raise HTTPException(400, "JSON no válido")
+        try:
+            validated = settings_io.save(config_path, changes)
         except ValidationError as exc:
             errors = [
                 {"field": ".".join(str(p) for p in e["loc"]), "message": e["msg"]}
@@ -419,22 +508,61 @@ def create_app(
                 {"ok": False, "errors": [{"field": str(exc), "message": "campo desconocido"}]},
                 status_code=422,
             )
+        except TOMLKitError:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "errors": [
+                        {"field": "config", "message": "config.toml tiene sintaxis TOML no válida"}
+                    ],
+                },
+                status_code=422,
+            )
+        app.state.settings = validated
         return {"ok": True}
+
+    @app.post("/api/exclusions/quick")
+    async def api_exclusions_quick(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON no válido")
+        proc = body.get("process")
+        mode = body.get("mode")
+        if not isinstance(proc, str) or mode not in ("full", "screen"):
+            raise HTTPException(400, "Parámetros no válidos")
+        try:
+            validated, added = settings_io.add_exclusion(config_path, proc, mode)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except (ValidationError, TOMLKitError) as exc:
+            log.warning("quick exclusion failed: %s", describe_error(exc))
+            return JSONResponse(
+                {"ok": False, "detail": "No se pudo guardar config.toml."}, status_code=422
+            )
+        app.state.settings = validated
+        return {"ok": True, "added": added, "process": proc.strip().lower(), "mode": mode}
 
     @app.get("/api/status")
     def api_status():
         last = None
+        state = None
         ocr = {}
         if paths.db.exists():
             r = Reader(paths.db)
             try:
                 last = r.last_activity_ts()
+                current = r.open_sessions()
+                state = current[-1].state if current else None
                 ocr = r.ocr_counts()
             finally:
                 r.close()
         active = last is not None and now_ms() - last < 60_000
         return {
             "daemon_active": active,
+            "state": state,
             "last_activity": iso(last) if last else None,
             "ocr": ocr,
             "audio_pending": Spool(paths.audio_spool).pending_count()
@@ -475,11 +603,11 @@ def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> 
     server = uvicorn.Server(
         uvicorn.Config(app, host=HOST, port=port, log_config=None, access_log=False, lifespan="off")
     )
-    limit = settings.ui.idle_exit_min * 60
 
     def watchdog() -> None:
         while not server.should_exit:
             time.sleep(5)
+            limit = app.state.settings.ui.idle_exit_min * 60
             if idle.idle_seconds() > limit:
                 log.info("ui idle, exiting")
                 server.should_exit = True
@@ -488,7 +616,12 @@ def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> 
     state = launcher.write_state(paths.root, port, token)
     log.info("ui listening on %s:%d", HOST, port)
     if open_browser:
-        threading.Timer(1.0, webbrowser.open, args=(launcher.url(state),)).start()
+
+        def _open_when_ready() -> None:
+            if launcher.wait_until_listening(HOST, port, stop_check=lambda: server.should_exit):
+                webbrowser.open(launcher.url(state))
+
+        threading.Thread(target=_open_when_ready, name="ui-browser", daemon=True).start()
     try:
         server.run()
     except Exception as exc:

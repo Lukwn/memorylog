@@ -94,8 +94,14 @@ async function refreshStatus() {
     const { body } = await api("/api/status", { background: true });
     const pending = body.audio_pending ? ` · audio: ${body.audio_pending} pendientes` : "";
     const ocrPending = body.ocr && body.ocr.pending ? ` · OCR: ${body.ocr.pending} pendientes` : "";
-    node.textContent = (body.daemon_active ? "Colector activo" : "Colector sin actividad reciente") + pending + ocrPending;
-    node.className = "status " + (body.daemon_active ? "ok" : "off");
+    const paused = body.daemon_active && body.state === "paused";
+    const label = !body.daemon_active
+      ? "Colector sin actividad reciente"
+      : paused
+        ? "En pausa"
+        : "Colector activo";
+    node.textContent = label + pending + ocrPending;
+    node.className = "status " + (!body.daemon_active ? "off" : paused ? "paused" : "ok");
   } catch (e) {
     node.textContent = "Sin conexión";
     node.className = "status off";

@@ -31,8 +31,18 @@ function inputFor(section, f) {
 function valueOf(input) {
   const t = input.dataset.type;
   if (t === "bool") return input.checked;
-  if (t === "int") return input.value === "" ? null : parseInt(input.value, 10);
-  if (t === "float") return input.value === "" ? null : parseFloat(input.value);
+  if (t === "int") {
+    const s = input.value.trim();
+    if (s === "") return null;
+    const n = parseInt(s, 10);
+    return Number.isNaN(n) ? s : n;
+  }
+  if (t === "float") {
+    const s = input.value.trim();
+    if (s === "") return null;
+    const n = parseFloat(s);
+    return Number.isNaN(n) ? s : n;
+  }
   if (t === "list") return input.value.split("\n").map((s) => s.trim()).filter(Boolean);
   return input.value;
 }
@@ -40,6 +50,16 @@ function valueOf(input) {
 async function loadSettings() {
   const { body } = await api("/api/settings");
   document.getElementById("config-path").textContent = body.path;
+  const warn = document.getElementById("settings-warning");
+  if (warn) {
+    if (body.warning) {
+      warn.textContent = body.warning;
+      warn.hidden = false;
+    } else {
+      warn.textContent = "";
+      warn.hidden = true;
+    }
+  }
   formEl.replaceChildren();
   original = {};
   for (const s of body.sections) {
@@ -74,7 +94,9 @@ async function save() {
     result.textContent = "No se ha guardado: revisa los campos marcados.";
     result.className = "fail";
     for (const e of body.errors || []) {
-      const wrap = document.getElementById(`wrap-${e.field.replace(".", "-")}`);
+      const fullId = `wrap-${e.field.replaceAll(".", "-")}`;
+      const parentId = `wrap-${e.field.split(".").slice(0, 2).join("-")}`;
+      const wrap = document.getElementById(fullId) || document.getElementById(parentId);
       if (wrap) {
         wrap.classList.add("error");
         wrap.append(el("div", { class: "err", text: e.message }));

@@ -39,10 +39,12 @@ function weekColors() {
 /** Hours with at least 10 minutes of activity over the week (ignores stray blips). */
 function hourRange() {
   const perHour = new Array(24).fill(0);
-  const binsPerHour = 3600000 / data.bin_ms;
   for (const d of data.days) {
     for (const [idx, key] of d.bins) {
-      if (!(key in STATE_KEYS)) perHour[Math.floor(idx / binsPerHour)] += data.bin_ms;
+      if (key in STATE_KEYS) continue;
+      // Use local clock hour so 25-hour DST fall-back days never overflow perHour[24].
+      const h = new Date(d.start + idx * data.bin_ms).getHours();
+      if (h >= 0 && h < 24) perHour[h] += data.bin_ms;
     }
   }
   const busy = perHour.map((ms, h) => (ms >= 10 * 60000 ? h : null)).filter((h) => h !== null);
@@ -67,7 +69,7 @@ function render() {
   if (meetings.length) {
     const dot = el("span", { class: "dot" });
     dot.style.background = cssVar("--audio");
-    summary.append(el("span", { class: "chip" }, dot, `${meetings.length} reuniones · ${duration(meetMs)}`));
+    summary.append(el("span", { class: "chip" }, dot, `${meetings.length} reunión${meetings.length === 1 ? "" : "es"} · ${duration(meetMs)}`));
   }
   for (const app of ranked.slice(0, TOP_APPS)) {
     const dot = el("span", { class: "dot" });
@@ -139,8 +141,15 @@ function render() {
     if (id === null || tips[id] === undefined) { tooltip.hidden = true; return; }
     tooltip.textContent = tips[id];
     tooltip.hidden = false;
-    tooltip.style.left = `${ev.clientX + 14}px`;
-    tooltip.style.top = `${ev.clientY + 14}px`;
+    const pad = 14;
+    const w = tooltip.offsetWidth;
+    const h = tooltip.offsetHeight;
+    let left = ev.clientX + pad;
+    let top = ev.clientY + pad;
+    if (left + w > window.innerWidth - 8) left = ev.clientX - w - pad;
+    if (top + h > window.innerHeight - 8) top = ev.clientY - h - pad;
+    tooltip.style.left = `${Math.max(4, left)}px`;
+    tooltip.style.top = `${Math.max(4, top)}px`;
   });
   svg.addEventListener("mouseleave", () => { tooltip.hidden = true; });
   box.replaceChildren(svg);

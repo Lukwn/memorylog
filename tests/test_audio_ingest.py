@@ -142,7 +142,9 @@ def test_transcriber_retries_with_allowed_language():
 
     class FakeModel:
         def transcribe(self, samples, language=None, **kw):
-            calls.append((language, kw.get("hotwords")))
+            calls.append(
+                (language, kw.get("hotwords"), kw.get("temperature"), kw.get("vad_filter"))
+            )
             info = SimpleNamespace(
                 language=language or "de",
                 language_probability=0.6,
@@ -152,10 +154,149 @@ def test_transcriber_retries_with_allowed_language():
             return iter([]), info
 
     cfg = AudioConfig(vocabulary=["AcmeSync", "Redwood"])
-    result = whisper_transcriber(FakeModel(), cfg)(np.zeros(16000, dtype=np.float32))
+    pass_vad = lambda s, _: [{"start": 0, "end": s.size}]  # noqa: E731
+    result = whisper_transcriber(FakeModel(), cfg, vad=pass_vad)(np.zeros(16000, dtype=np.float32))
     # detected German; English is the best allowed but only 0.25 sure -> preferred Spanish
-    assert calls == [(None, "AcmeSync, Redwood"), ("es", "AcmeSync, Redwood")]
+    assert calls == [
+        (None, "AcmeSync, Redwood", [0.0, 0.2], False),
+        ("es", "AcmeSync, Redwood", [0.0, 0.2], False),
+    ]
     assert result.language == "es"
+
+
+def test_transcriber_upfront_vad_skips_silence():
+    from memorylog.audio.worker import whisper_transcriber
+    from memorylog.config import AudioConfig
+
+    called = []
+
+    class GuardModel:
+        def detect_language(self, **kw):
+            called.append("detect")
+            raise AssertionError("encoder must not run on silent audio")
+
+        def transcribe(self, *a, **kw):
+            called.append("transcribe")
+            raise AssertionError("transcribe must not run on silent audio")
+
+    cfg = AudioConfig()
+    # Real bundled ONNX Silero VAD on silence skips Whisper completely.
+    res = whisper_transcriber(GuardModel(), cfg)(np.zeros(16000, dtype=np.float32))
+    assert res.segments == [] and res.language is None and called == []
+
+
+def test_transcriber_restores_timestamps_and_caches_language():
+    from types import SimpleNamespace
+
+    from memorylog.audio.worker import whisper_transcriber
+    from memorylog.config import AudioConfig
+
+    detects = []
+    transcribes = []
+
+    class FakeModel:
+        def __init__(self):
+            self.avg_logprob = -0.2
+
+        def detect_language(self, audio=None):
+            detects.append(audio.size)
+            return "es", 0.96, [("es", 0.96), ("en", 0.03)]
+
+        def transcribe(self, samples, language=None, **kw):
+            transcribes.append((language, samples.size))
+            s = SimpleNamespace(
+                start=0.2,
+                end=1.5,
+                text="Hola mundo",
+                avg_logprob=self.avg_logprob,
+                no_speech_prob=0.05,
+                compression_ratio=1.1,
+            )
+            info = SimpleNamespace(
+                language=language,
+                language_probability=1.0,
+                duration=samples.size / 16000,
+                all_language_probs=None,
+            )
+            return iter([s]), info
+
+    model = FakeModel()
+    # Simulate VAD trimming 1 s of leading silence (speech at 1.0s..3.0s).
+    trim_vad = lambda s, _: [{"start": 16000, "end": 48000}]  # noqa: E731
+    tr = whisper_transcriber(model, AudioConfig(), vad=trim_vad)
+    audio = np.ones(48000, dtype=np.float32)
+
+    # Chunk 1: detects language once, transcribes once, restores timestamps (+1.0s).
+    r1 = tr(audio, source="system", chunk_ts_s=100.0)
+    assert len(detects) == 1
+    assert transcribes == [("es", 32000)]
+    assert (r1.segments[0].start_s, r1.segments[0].end_s) == (1.2, 2.5)
+    assert r1.language == "es" and r1.language_probability == 0.96
+
+    # Chunk 2 (30 s later, same source): uses cached language, skipping detect_language!
+    tr(audio, source="system", chunk_ts_s=130.0)
+    assert len(detects) == 1
+    assert len(transcribes) == 2 and transcribes[-1][0] == "es"
+
+    # Different source ("mic") detects independently.
+    tr(audio, source="mic", chunk_ts_s=135.0)
+    assert len(detects) == 2
+
+    # Low-confidence cached run invalidates cache for next chunk.
+    model.avg_logprob = -1.2
+    tr(audio, source="system", chunk_ts_s=160.0)
+    assert len(detects) == 2  # still used cache on this chunk
+    model.avg_logprob = -0.2
+    tr(audio, source="system", chunk_ts_s=170.0)
+    assert len(detects) == 3  # cache was invalidated, so re-detected
+
+    # Expired cache (>120 s) re-detects.
+    tr(audio, source="system", chunk_ts_s=350.0)
+    assert len(detects) == 4
+
+
+def test_spool_orders_system_before_mic_for_close_timestamps(store, tmp_path):
+    spool = Spool(tmp_path / "spool")
+    heard = "Revisamos el despliegue del servicio de pagos para mañana"
+
+    def write(source, ts):
+        key = make_key(source, ts)
+        meta = ChunkMeta(key, ts, ts + 4000, source, "ms-teams.exe" if source == "system" else None)
+        spool.write_chunk(meta, np.zeros(4 * 16000, dtype=np.float32))
+        spool.write_result(ChunkResult(key, "es", 0.95, 4.0, [seg(0.2, 3.8, heard)]))
+        return key
+
+    mic_key = write("mic", T0)
+    sys_key = write("system", T0 + 1000)
+    assert spool.result_keys() == [sys_key, mic_key]
+
+    # Because system ingests first, the mic echo is skipped before insert (only 1 insert).
+    assert ingest_results(store, spool, None) == 1
+    conn = sqlite3.connect(store.db_path)
+    rows = conn.execute("SELECT source FROM audio_segments").fetchall()
+    conn.close()
+    assert rows == [("system",)]
+
+
+def test_worker_lock_prevents_duplicate_worker(tmp_path):
+    from memorylog.audio.worker import _WorkerLock
+
+    spool = Spool(tmp_path / "spool")
+    put_chunk(spool)
+    lock = _WorkerLock(spool.root)
+    assert lock.acquire()
+    try:
+        called = []
+
+        def factory():
+            called.append(1)
+            return fake_transcriber
+
+        assert run_worker(spool, factory, idle_exit_s=0, poll_s=0) == 0
+        assert called == []
+        assert len(spool.pending_keys()) == 1  # untouched by duplicate worker
+    finally:
+        lock.release()
 
 
 def test_echo_between_mic_and_system_keeps_system(store, tmp_path):
@@ -191,12 +332,22 @@ def test_hallucination_filter():
     assert keep_segment(seg(0, 1, "Vamos a revisar el presupuesto."))
     assert not keep_segment(seg(0, 1, "  "))
     assert not keep_segment(seg(0, 1, "¡Gracias por ver el vídeo!"))
+    assert not keep_segment(seg(0, 1, "¡Gracias!", logprob=-0.2))
+    assert not keep_segment(seg(0, 1, "Hasta luego.", logprob=-0.2))
+    assert not keep_segment(seg(0, 1, "[Música]", logprob=-0.1))
+    assert not keep_segment(seg(0, 1, "(risas)", logprob=-0.1))
+    assert not keep_segment(seg(0, 1, "♪ música ♪", logprob=-0.1))
     assert not keep_segment(seg(0, 1, "Thank you."))
     assert not keep_segment(seg(0, 1, "algo", logprob=-1.5, no_speech=0.9))
+    # Standalone no_speech_prob ceiling catches high-logprob silence hallucinations
+    assert not keep_segment(seg(0, 1, "Seguimos con la demo.", logprob=-0.2, no_speech=0.9))
     assert not keep_segment(seg(0, 1, "la la la la la la", ratio=3.1))
     assert not keep_segment(seg(0, 1, "Und dann bis zum nächsten Mal."))
-    assert not keep_segment(seg(0, 1, "Gracias.", logprob=-0.9))  # short and unsure
-    assert keep_segment(seg(0, 1, "Gracias.", logprob=-0.2))  # short but clear
+    assert not keep_segment(seg(0, 1, "Vale.", logprob=-0.9))  # short and unsure
+    assert keep_segment(seg(0, 1, "Vale.", logprob=-0.2))  # short but clear
+    # Intra-segment phrase repetitions (e.g. "A B A B")
+    assert not keep_segment(seg(0, 1, "uno dos uno dos", logprob=-0.2))
+    assert not keep_segment(seg(0, 1, "¿Qué es? ¿Qué es? ¿Qué es?", logprob=-0.2))
     # far-field meeting hallucinations seen in real use
     outro = "That's the end of this video. Thank you for watching and see you in the next video."
     assert not keep_segment(seg(0, 1, outro, logprob=-0.9))
@@ -204,5 +355,17 @@ def test_hallucination_filter():
     assert keep_segment(seg(0, 1, "Deberían tener fijado un identificador.", logprob=-0.35), 0.35)
     from memorylog.audio.hallucinations import filter_segments
 
-    kept = filter_segments([seg(0, 1, "Gracias."), seg(1, 2, "gracias"), seg(2, 3, "Seguimos.")])
-    assert [s.text for s in kept] == ["Gracias.", "Seguimos."]
+    kept = filter_segments([seg(0, 1, "Vale."), seg(1, 2, "vale"), seg(2, 3, "Seguimos.")])
+    assert [s.text for s in kept] == ["Vale.", "Seguimos."]
+
+    # Inter-segment 2-period phrase repetition ("A", "B", "A", "B")
+    alternating = filter_segments(
+        [
+            seg(0, 1, "Vale."),
+            seg(1, 2, "Bueno."),
+            seg(2, 3, "Vale."),
+            seg(3, 4, "Bueno."),
+            seg(4, 5, "Seguimos con el sprint."),
+        ]
+    )
+    assert [s.text for s in alternating] == ["Vale.", "Bueno.", "Vale.", "Seguimos con el sprint."]

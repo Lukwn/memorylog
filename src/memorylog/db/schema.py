@@ -85,6 +85,17 @@ MIGRATIONS: dict[int, str] = {
     );
     CREATE INDEX ix_meetings_start ON meetings (start_ts);
     """,
+    5: """
+    -- Direct FTS5 rowid link for O(1) echo deletion + hot-path indexes.
+    ALTER TABLE audio_segments ADD COLUMN fts_rowid INTEGER;
+    CREATE INDEX IF NOT EXISTS ix_ws_open ON window_sessions (start_ts) WHERE closed = 0;
+    CREATE INDEX IF NOT EXISTS ix_ss_file_ts ON screenshots (ts) WHERE file_path IS NOT NULL;
+    CREATE INDEX IF NOT EXISTS ix_ss_ocr_ts ON screenshots (ocr_state, ts);
+    CREATE INDEX IF NOT EXISTS ix_ss_mon_ocr ON screenshots (monitor, ocr_state, id);
+    CREATE INDEX IF NOT EXISTS ix_as_src_end ON audio_segments (source, end_ts, start_ts);
+    CREATE INDEX IF NOT EXISTS ix_meetings_open ON meetings (start_ts) WHERE closed = 0;
+    CREATE INDEX IF NOT EXISTS ix_meetings_end ON meetings (end_ts);
+    """,
 }
 
 OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
@@ -104,6 +115,8 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     conn.row_factory = sqlite3.Row
     return conn
 

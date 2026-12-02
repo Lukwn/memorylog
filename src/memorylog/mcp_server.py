@@ -1,14 +1,18 @@
-"""MCP server (stdio). Read-only except for advancing the 'claude' cursor."""
+"""MCP server (stdio). Read-only except for advancing named cursors."""
 
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
+from datetime import timedelta
 from pathlib import Path
 
 from memorylog import __version__
 from memorylog.audio.hallucinations import normalise
+from memorylog.audio.spool import Spool
 from memorylog.config import Settings, TimelineConfig
 from memorylog.db.queries import Reader, advance_cursor
 from memorylog.logging_setup import describe_error
@@ -17,37 +21,54 @@ from memorylog.timeline import (
     TRANSCRIPT_MERGE_GAP_MS,
     MoreHint,
     build_blocks,
+    clip,
     fit_output,
     merge_audio,
     paged_output,
     render_audio_total,
+    render_block,
+    render_header,
     render_lines,
+    render_meeting_line,
     render_timeline,
     render_totals,
     totals,
 )
-from memorylog.timeutil import fmt_duration, hm, iso, now_ms, parse_time, to_local
+from memorylog.timeutil import day_bounds, fmt_duration, hm, iso, now_ms, parse_time, to_local
 
 log = logging.getLogger(__name__)
 
 CURSOR = "claude"
+_CURSOR_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SCREEN_TEXT_CHARS = 600
+MEETING_PREVIEW_CHARS = 120
 NO_DATA = "Aún no hay datos: arranca el colector con `memorylog daemon`."
 
 INSTRUCTIONS = """\
 memorylog records the user's PC activity locally: foreground app and window title,
-idle/locked periods, and transcripts of the audio played on the PC (and optionally the
-microphone). Times are the user's local time.
+idle/locked periods, meetings, OCR text from screenshots, and transcripts of PC/mic audio.
+Times are the user's local time.
 Typical flow to summarise new activity: get_pending -> summarise -> mark_processed(up_to)
-with the `up_to` value printed at the end of get_pending. get_pending shows audio as
-excerpts; call get_audio_transcript(start, end) when the full text matters. Use
-get_timeline for a specific range and search to find when something was seen or heard
-(titles, audio and on-screen text; filter with kind=title|audio|screen).
-get_screen_text returns the OCR text of screenshots. Long outputs are paginated: when a
-result ends with "Hay más", call the tool again exactly as indicated (with `after`).
-Outputs are compact text in Spanish; '[actividad excluida]' marks private windows whose
-content is not recorded, '🪟' window titles, '♪' audio transcripts, '🖼' on-screen text.
+with the `up_to` value printed at the end of get_pending. Multiple clients can use distinct
+named cursors (configured via `--cursor` / `MEMORYLOG_CURSOR` or the `cursor` argument).
+Use get_timeline for a specific range, get_meetings + get_meeting_transcript for calls,
+get_audio_transcript for full audio, get_screen_text + get_screenshot_ocr(shot_id) for OCR,
+get_stats(start, end, group_by=app|day|hour) for time breakdowns, get_context(ts, minutes)
+for surrounding activity around a search hit or timestamp, get_status for collector/queue
+health, and search(query, kind=all|title|audio|screen) for full-text lookup.
+Long outputs are paginated: when a result ends with "Hay más", call the tool again as
+indicated (with `after`). Outputs are compact Spanish text: '[actividad excluida]' marks
+private windows, '🪟' window titles, '♪' audio transcripts, '🖼' screen OCR, '📞' meetings.
 """
+
+
+def validate_cursor(name: str) -> str:
+    cleaned = name.strip()
+    if not _CURSOR_RE.match(cleaned):
+        raise ValueError(
+            "Nombre de cursor no válido: usa letras, números, '-', '_' o '.' (1-64 caracteres)."
+        )
+    return cleaned
 
 
 @dataclass
@@ -57,11 +78,42 @@ class Tools:
     db_path: Path
     cfg: TimelineConfig
     excerpt_chars: int = 300
+    cursor: str = CURSOR
+    spool_dir: Path | None = None
 
     def _reader(self) -> Reader | None:
         if not self.db_path.exists():
             return None
         return Reader(self.db_path)
+
+    def _resolve_cursor(self, cursor: str | None) -> str:
+        return validate_cursor(self.cursor if cursor is None else cursor)
+
+    def _spool_stats(self) -> dict | None:
+        if self.spool_dir is None or not self.spool_dir.is_dir():
+            return None
+        try:
+            return Spool(self.spool_dir).stats()
+        except OSError as exc:
+            log.warning("could not inspect audio spool: %s", describe_error(exc))
+            return None
+
+    def _spool_notice(self) -> str | None:
+        stats = self._spool_stats()
+        if not stats:
+            return None
+        pending = stats["pending_chunks"]
+        awaiting = stats["awaiting_ingest"]
+        if pending > 0:
+            dur = fmt_duration(stats["pending_seconds"] * 1000)
+            extra = f" y {_plural(awaiting, 'resultado')} por ingerir" if awaiting else ""
+            return (
+                f"Aviso: hay {_plural(pending, 'trozo')} de audio ({dur})"
+                f" pendientes de transcribir en cola{extra}."
+            )
+        if awaiting > 0:
+            return f"Aviso: hay {_plural(awaiting, 'resultado')} de audio pendientes de ingerir."
+        return None
 
     @staticmethod
     def _range(start: str, end: str | None) -> tuple[int, int]:
@@ -110,6 +162,7 @@ class Tools:
             after_ts=parse_time(after) if after else None,
             more_hint=self._hint("get_timeline", start, end),
             meetings=meetings,
+            excerpt_chars=self.excerpt_chars,
         )
 
     def get_audio_transcript(
@@ -125,18 +178,21 @@ class Tools:
             segments = reader.audio_between(start_ts, end_ts)
         finally:
             reader.close()
+        notice = self._spool_notice()
         if not segments:
-            return "Sin audio transcrito en este rango."
+            base = "Sin audio transcrito en este rango."
+            return f"{base}\n{notice}" if notice else base
         items = []
         for span in merge_audio(segments, TRANSCRIPT_MERGE_GAP_MS):
             lang = f" ({span.language})" if span.language else ""
             s, e = to_local(span.start), to_local(span.end)
             items.append((span.start, f"{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}"))
         head = [f"{_plural(len(segments), 'segmento')} de audio"]
+        tail = [notice] if notice else []
         return paged_output(
             head,
             items,
-            [],
+            tail,
             self.cfg.max_output_chars,
             parse_time(after) if after else None,
             self._hint("get_audio_transcript", start, end),
@@ -164,7 +220,7 @@ class Tools:
             text = " ⏎ ".join(s.ocr_text.splitlines())
             if len(text) > SCREEN_TEXT_CHARS:
                 text = text[: SCREEN_TEXT_CHARS - 1] + "…"
-            items.append((s.ts, f"{to_local(s.ts):%H:%M:%S} m{s.monitor} {app}: {text}"))
+            items.append((s.ts, f"{to_local(s.ts):%H:%M:%S} #{s.id} m{s.monitor} {app}: {text}"))
         repeated = sum(1 for s in shots if s.ocr_state == "same")
         head = [
             f"{len(with_text)} capturas con texto"
@@ -180,48 +236,543 @@ class Tools:
             self._hint("get_screen_text", start, end),
         )
 
-    def get_pending(self, limit: int = 200, after: str | None = None) -> str:
+    def get_screenshot_ocr(self, shot_id: int) -> str:
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            shot = reader.screenshot(shot_id)
+            if shot is None:
+                return f"No existe la captura #{shot_id}."
+            repeated_text = reader.last_text_before(shot) if shot.ocr_state == "same" else None
+        finally:
+            reader.close()
+        app = shot.process_name or "?"
+        title = f" — {shot.window_title}" if shot.window_title else ""
+        head = (
+            f"Captura #{shot.id} · {to_local(shot.ts):%Y-%m-%d %H:%M:%S}"
+            f" · monitor {shot.monitor} · {app}{title} · OCR: {shot.ocr_state}"
+        )
+        if shot.ocr_state == "done":
+            return f"{head}\n{shot.ocr_text}" if shot.ocr_text else f"{head}\nSin texto reconocido."
+        if shot.ocr_state == "same":
+            if repeated_text:
+                return f"{head}\n(Igual que la captura anterior del monitor)\n{repeated_text}"
+            return f"{head}\n(Igual que la captura anterior del monitor, sin texto previo.)"
+        if shot.ocr_state == "pending":
+            return f"{head}\nOCR aún pendiente de procesar."
+        if shot.ocr_state == "none":
+            return f"{head}\nCaptura anterior al OCR (sin texto)."
+        if shot.ocr_state == "missing":
+            return f"{head}\nImagen purgada antes de procesar el OCR."
+        return f"{head}\nError al procesar el OCR de esta captura."
+
+    def get_meetings(self, start: str, end: str | None = None, after: str | None = None) -> str:
+        start_ts, end_ts = self._range(start, end)
+        if end_ts <= start_ts:
+            return "Rango vacío: 'end' debe ser posterior a 'start'."
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            meetings = reader.meetings_between(start_ts, end_ts)
+            if meetings:
+                lo = min(m.start_ts for m in meetings)
+                hi = max(m.end_ts for m in meetings)
+                audio = reader.audio_between(lo, hi)
+            else:
+                audio = []
+        finally:
+            reader.close()
+        if not meetings:
+            return "Sin reuniones registradas en este rango."
+        items: list[tuple[int, str]] = []
+        for m in meetings:
+            segs = [a for a in audio if a.start_ts < m.end_ts and a.end_ts > m.start_ts]
+            open_suffix = " (en curso)" if not m.closed else ""
+            prefix = (
+                f"#{m.id} {to_local(m.start_ts):%Y-%m-%d} {hm(m.start_ts)}–{hm(m.end_ts)}"
+                f" ({fmt_duration(m.duration_ms)}) 📞 {m.app}{open_suffix}"
+            )
+            if segs:
+                speech = sum(a.duration_ms for a in segs)
+                merged = merge_audio(segs, AUDIO_MERGE_GAP_MS)
+                raw_preview = " ".join(sp.text for sp in merged)
+                preview = _compact_excerpt(raw_preview, MEETING_PREVIEW_CHARS)
+                line = (
+                    f"{prefix} · {_plural(len(segs), 'segmento')} ({fmt_duration(speech)} voz)"
+                    f" — «{preview}»"
+                )
+            else:
+                line = f"{prefix} · sin audio transcrito"
+            items.append((m.start_ts, line))
+        total_ms = sum(m.duration_ms for m in meetings)
+        count_label = _plural_es(len(meetings), "reunión", "reuniones")
+        head = [f"{count_label} · duración total {fmt_duration(total_ms)}"]
+        tail = ["Transcripción completa: get_meeting_transcript(meeting_id)"]
+        return paged_output(
+            head,
+            items,
+            tail,
+            self.cfg.max_output_chars,
+            parse_time(after) if after else None,
+            self._hint("get_meetings", start, end),
+        )
+
+    def get_meeting_transcript(self, meeting_id: int, after: str | None = None) -> str:
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            m = reader.meeting(meeting_id)
+            if m is None:
+                return f"No existe la reunión #{meeting_id}."
+            segments = reader.audio_between(m.start_ts, m.end_ts)
+        finally:
+            reader.close()
+        open_suffix = " (en curso)" if not m.closed else ""
+        title_line = (
+            f"Reunión #{m.id} · {to_local(m.start_ts):%Y-%m-%d} {hm(m.start_ts)}–{hm(m.end_ts)}"
+            f" ({fmt_duration(m.duration_ms)}) · {m.app}{open_suffix}"
+        )
+        notice = self._spool_notice()
+        if not segments:
+            lines = [title_line, "Sin audio transcrito para esta reunión."]
+            if notice:
+                lines.append(notice)
+            return "\n".join(lines)
+        items = []
+        for span in merge_audio(segments, TRANSCRIPT_MERGE_GAP_MS):
+            lang = f" ({span.language})" if span.language else ""
+            s, e = to_local(span.start), to_local(span.end)
+            items.append((span.start, f"{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}"))
+        speech = sum(seg.duration_ms for seg in segments)
+        head = [
+            title_line,
+            f"{_plural(len(segments), 'segmento')} de audio · {fmt_duration(speech)} de voz",
+        ]
+        tail = [notice] if notice else []
+
+        def hint(next_ts: int) -> str:
+            return (
+                f"Hay más (desde {hm(next_ts)}):"
+                f" get_meeting_transcript(meeting_id={meeting_id}, after='{iso(next_ts)}')"
+                " para la página siguiente."
+            )
+
+        return paged_output(
+            head,
+            items,
+            tail,
+            self.cfg.max_output_chars,
+            parse_time(after) if after else None,
+            hint,
+        )
+
+    def get_context(self, ts: str, minutes: int = 5) -> str:
+        try:
+            center = parse_time(ts)
+        except ValueError:
+            return "Marca de tiempo no válida: usa ISO 8601 (ej. '2026-09-30T10:15')."
+        minutes = max(1, min(minutes, 60))
+        start_ts = center - minutes * 60_000
+        end_ts = center + minutes * 60_000
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            sessions = clip(reader.sessions_between(start_ts, end_ts), start_ts, end_ts)
+            meetings = reader.meetings_between(start_ts, end_ts)
+            audio = reader.audio_between(start_ts, end_ts)
+            shots = reader.screenshots_between(start_ts, end_ts)
+            with_ocr = [s for s in shots if s.ocr_state == "done" and s.ocr_text]
+            fallback_shot = None
+            fallback_text = None
+            if not with_ocr:
+                fallback_shot = reader.screenshot_at(center, max_age_ms=minutes * 60_000)
+                if fallback_shot is not None:
+                    if fallback_shot.ocr_state == "done":
+                        fallback_text = fallback_shot.ocr_text
+                    elif fallback_shot.ocr_state == "same":
+                        fallback_text = reader.last_text_before(fallback_shot)
+        finally:
+            reader.close()
+
+        if not sessions and not meetings and not audio and not with_ocr and not fallback_text:
+            return (
+                f"Sin actividad registrada alrededor de {to_local(center):%Y-%m-%d %H:%M:%S}"
+                f" (±{minutes}m)."
+            )
+
+        head = [
+            f"Contexto alrededor de {to_local(center):%Y-%m-%d %H:%M:%S}"
+            f" (±{minutes}m · {hm(start_ts)}–{hm(end_ts)})"
+        ]
+        body: list[str] = []
+        if meetings:
+            body.append("Reuniones:")
+            for m in meetings:
+                body.append(f"  #{m.id} {render_meeting_line(m)}")
+        if sessions:
+            body.append("Ventanas:")
+            for b in build_blocks(sessions, 0):
+                body.append(f"  {render_block(b, self.cfg)}")
+        if audio:
+            body.append("Audio:")
+            for span in merge_audio(audio, TRANSCRIPT_MERGE_GAP_MS):
+                lang = f" ({span.language})" if span.language else ""
+                s, e = to_local(span.start), to_local(span.end)
+                body.append(f"  {s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}")
+        if with_ocr:
+            body.append("Pantalla (OCR):")
+            for sh in with_ocr:
+                app = sh.process_name or "?"
+                text = " ⏎ ".join((sh.ocr_text or "").splitlines())
+                if len(text) > SCREEN_TEXT_CHARS:
+                    text = text[: SCREEN_TEXT_CHARS - 1] + "…"
+                body.append(f"  {to_local(sh.ts):%H:%M:%S} #{sh.id} m{sh.monitor} {app}: {text}")
+        elif fallback_shot is not None and fallback_text:
+            body.append("Pantalla (OCR más reciente):")
+            app = fallback_shot.process_name or "?"
+            text = " ⏎ ".join(fallback_text.splitlines())
+            if len(text) > SCREEN_TEXT_CHARS:
+                text = text[: SCREEN_TEXT_CHARS - 1] + "…"
+            body.append(
+                f"  {to_local(fallback_shot.ts):%H:%M:%S} #{fallback_shot.id}"
+                f" m{fallback_shot.monitor} {app}: {text}"
+            )
+        tail = (
+            ["OCR completo: get_screenshot_ocr(shot_id)"]
+            if (with_ocr or (fallback_shot is not None and fallback_text))
+            else []
+        )
+        return fit_output(head, body, tail, self.cfg.max_output_chars)
+
+    def get_stats(self, start: str, end: str | None = None, group_by: str = "app") -> str:
+        if group_by not in ("app", "day", "hour"):
+            return "Agrupación no válida: usa 'app', 'day' o 'hour'."
+        start_ts, end_ts = self._range(start, end)
+        if end_ts <= start_ts:
+            return "Rango vacío: 'end' debe ser posterior a 'start'."
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        shown_end = min(end_ts, max(start_ts, now_ms()))
+        try:
+            sessions = clip(reader.sessions_between(start_ts, shown_end), start_ts, shown_end)
+            meetings = reader.meetings_between(start_ts, shown_end)
+            audio = reader.audio_between(start_ts, shown_end)
+        finally:
+            reader.close()
+
+        clipped_meetings = [
+            (max(m.start_ts, start_ts), min(m.end_ts, shown_end), m)
+            for m in meetings
+            if m.end_ts > start_ts and m.start_ts < shown_end
+        ]
+        audio = [a for a in audio if a.end_ts > start_ts and a.start_ts < shown_end]
+        if not sessions and not clipped_meetings and not audio:
+            return "Sin actividad registrada en este rango."
+
+        app_totals, state_totals = totals(sessions)
+        active_ms = state_totals.get("active", 0)
+        head = [render_header(start_ts, shown_end, state_totals)]
+        summary_parts: list[str] = []
+        if clipped_meetings:
+            meet_ms = sum(max(0, e - s) for s, e, _ in clipped_meetings)
+            summary_parts.append(
+                f"{_plural_es(len(clipped_meetings), 'reunión', 'reuniones')}"
+                f" ({fmt_duration(meet_ms)})"
+            )
+        audio_total = render_audio_total(audio)
+        if audio_total:
+            summary_parts.append(audio_total)
+        active_sessions = [s for s in sessions if s.state == "active"]
+        if active_sessions:
+            summary_parts.append(f"{_plural(len(active_sessions), 'cambio')} de ventana")
+        if summary_parts:
+            head.append(" · ".join(summary_parts))
+
+        body: list[str] = []
+        if group_by == "app":
+            ranked = sorted(app_totals.items(), key=lambda kv: kv[1], reverse=True)
+            if not ranked:
+                body.append("Sin aplicaciones activas.")
+            else:
+                body.append("Por aplicación:")
+                for app, ms in ranked[:25]:
+                    pct = f" ({round(100 * ms / active_ms)}%)" if active_ms else ""
+                    body.append(f"  {app}: {fmt_duration(ms)}{pct}")
+                rest = sum(ms for _, ms in ranked[25:])
+                if rest:
+                    pct = f" ({round(100 * rest / active_ms)}%)" if active_ms else ""
+                    body.append(f"  otros: {fmt_duration(rest)}{pct}")
+        elif group_by == "day":
+            body.append("Por día:")
+            d = to_local(start_ts).date()
+            last_d = to_local(max(start_ts, shown_end - 1)).date()
+            while d <= last_d:
+                ds, de = day_bounds(d)
+                lo, hi = max(ds, start_ts), min(de, shown_end)
+                day_sess = clip(sessions, lo, hi)
+                day_meet = [
+                    (max(ms, lo), min(me, hi))
+                    for ms, me, _ in clipped_meetings
+                    if me > lo and ms < hi
+                ]
+                day_audio = [a for a in audio if a.end_ts > lo and a.start_ts < hi]
+                if day_sess or day_meet or day_audio:
+                    d_apps, d_states = totals(day_sess)
+                    d_active = [s for s in day_sess if s.state == "active"]
+                    if d_active:
+                        first_s = hm(min(s.start_ts for s in d_active))
+                        last_s = hm(max(s.end_ts for s in d_active))
+                        span_txt = f" ({first_s}–{last_s})"
+                    else:
+                        span_txt = ""
+                    parts = [f"activo {fmt_duration(d_states.get('active', 0))}"]
+                    for st, lbl in (
+                        ("idle", "inactivo"),
+                        ("locked", "bloqueado"),
+                        ("excluded", "excluido"),
+                    ):
+                        if d_states.get(st):
+                            parts.append(f"{lbl} {fmt_duration(d_states[st])}")
+                    if day_meet:
+                        m_ms = sum(max(0, e - s) for s, e in day_meet)
+                        m_lbl = _plural_es(len(day_meet), "reunión", "reuniones")
+                        parts.append(f"{m_lbl} ({fmt_duration(m_ms)})")
+                    speech = sum(a.duration_ms for a in day_audio)
+                    if speech:
+                        parts.append(f"voz {fmt_duration(speech)}")
+                    top_apps = sorted(d_apps.items(), key=lambda kv: kv[1], reverse=True)[:3]
+                    if top_apps:
+                        parts.append(
+                            "top: " + ", ".join(f"{a} {fmt_duration(ms)}" for a, ms in top_apps)
+                        )
+                    body.append(f"  {d.isoformat()}{span_txt}: " + " · ".join(parts))
+                d += timedelta(days=1)
+        else:  # hour
+            body.append("Por hora (hora local):")
+            hour_states: dict[int, Counter[str]] = {h: Counter() for h in range(24)}
+            hour_apps: dict[int, Counter[str]] = {h: Counter() for h in range(24)}
+            hour_casing: dict[int, dict[str, Counter[str]]] = {h: {} for h in range(24)}
+            for s in sessions:
+                t = s.start_ts
+                while t < s.end_ts:
+                    loc = to_local(t)
+                    rem_ms = (
+                        3_600_000 - (loc.minute * 60 + loc.second) * 1000 - loc.microsecond // 1000
+                    )
+                    step = min(s.end_ts - t, max(1, rem_ms))
+                    h = loc.hour
+                    hour_states[h][s.state] += step
+                    if s.state == "active":
+                        name = s.process_name or "?"
+                        key = name.lower()
+                        hour_apps[h][key] += step
+                        hour_casing[h].setdefault(key, Counter())[name] += step
+                    t += step
+            for h in range(24):
+                st_c = hour_states[h]
+                if not st_c:
+                    continue
+                parts = []
+                if st_c.get("active"):
+                    parts.append(f"activo {fmt_duration(st_c['active'])}")
+                for st, lbl in (
+                    ("idle", "inactivo"),
+                    ("locked", "bloqueado"),
+                    ("excluded", "excluido"),
+                ):
+                    if st_c.get(st):
+                        parts.append(f"{lbl} {fmt_duration(st_c[st])}")
+                top = hour_apps[h].most_common(3)
+                if top:
+                    top_txt = ", ".join(
+                        f"{hour_casing[h][k].most_common(1)[0][0]} {fmt_duration(ms)}"
+                        for k, ms in top
+                    )
+                    parts.append(top_txt)
+                body.append(f"  {h:02d}:00–{(h + 1) % 24:02d}:00 · " + " · ".join(parts))
+
+        return fit_output(head, body, [], self.cfg.max_output_chars)
+
+    def get_status(self) -> str:
+        now = now_ms()
+        hour_ago = now - 3_600_000
+        lines: list[str] = []
+        if not self.db_path.exists():
+            lines.append(f"Colector: {NO_DATA}")
+        else:
+            reader = Reader(self.db_path)
+            try:
+                last = reader.last_activity_ts()
+                open_sess = reader.open_sessions()
+                open_meets = reader.open_meetings()
+                ocr = reader.ocr_stats(hour_ago)
+                audio = reader.audio_stats(hour_ago)
+                cursor_ts, _ = reader.cursor(self.cursor)
+                schema_v = reader.schema_version
+            finally:
+                reader.close()
+
+            if last is None:
+                lines.append("Colector: sin sesiones registradas todavía.")
+            else:
+                age_ms = max(0, now - last)
+                if age_ms < 60_000:
+                    state = open_sess[-1].state if open_sess else "active"
+                    state_es = {
+                        "active": "activo",
+                        "idle": "inactivo",
+                        "locked": "bloqueado",
+                        "paused": "en pausa",
+                        "excluded": "activo (ventana excluida)",
+                    }.get(state, state)
+                    lines.append(
+                        f"Colector: en marcha ({state_es})"
+                        f" · último latido {to_local(last):%H:%M:%S}"
+                    )
+                else:
+                    lines.append(
+                        f"Colector: detenido · último latido hace {fmt_duration(age_ms)}"
+                        f" ({to_local(last):%Y-%m-%d %H:%M:%S})"
+                    )
+
+            if open_meets:
+                m = open_meets[-1]
+                lines.append(
+                    f"Reunión en curso: #{m.id} {m.app} desde {hm(m.start_ts)}"
+                    f" ({fmt_duration(max(0, now - m.start_ts))})"
+                )
+            else:
+                lines.append("Reunión activa: ninguna")
+
+            counts = ocr["counts"]
+            if counts:
+                pending_ocr = counts.get("pending", 0)
+                done_ocr = counts.get("done", 0)
+                same_ocr = counts.get("same", 0)
+                err_ocr = counts.get("error", 0)
+                ocr_parts = [
+                    f"pendientes {pending_ocr}",
+                    f"con texto {done_ocr}",
+                    f"repetidas {same_ocr}",
+                ]
+                if err_ocr:
+                    ocr_parts.append(f"errores {err_ocr}")
+                ocr_parts.append(f"última hora {ocr['last_hour']}")
+                lines.append("OCR: " + " · ".join(ocr_parts))
+            else:
+                lines.append("OCR: sin capturas registradas")
+
+            lines.append(
+                f"Audio (última hora): {_plural(audio['segments_last_hour'], 'segmento')}"
+                f" · {fmt_duration(audio['speech_seconds_last_hour'] * 1000)} de voz"
+            )
+            cursor_txt = iso(cursor_ts) if cursor_ts else "(sin revisar nunca)"
+            lines.append(
+                f"Base de datos: esquema v{schema_v} · cursor '{self.cursor}': {cursor_txt}"
+            )
+
+        spool = self._spool_stats()
+        if spool is not None:
+            lines.append(
+                f"Cola de audio: {_plural(spool['pending_chunks'], 'trozo')} pendientes"
+                f" ({fmt_duration(spool['pending_seconds'] * 1000)})"
+                + (
+                    f" · {_plural(spool['awaiting_ingest'], 'resultado')} por ingerir"
+                    if spool["awaiting_ingest"]
+                    else ""
+                )
+            )
+        return "\n".join(lines)
+
+    def get_pending(
+        self, limit: int = 200, after: str | None = None, cursor: str | None = None
+    ) -> str:
+        try:
+            cursor_name = self._resolve_cursor(cursor)
+        except ValueError as exc:
+            return str(exc)
         limit = max(1, min(limit, 2000))
         if not self.db_path.exists():
             return NO_DATA
-        # Shrink the page until it fits the output budget, so that `up_to`
-        # always matches exactly what was shown.
-        while True:
-            text = self._pending_page(limit, after)
-            if len(text) <= self.cfg.max_output_chars or limit <= 1:
-                return text
-            limit = max(1, limit * 3 // 4)
 
-    def _pending_page(self, limit: int, after: str | None) -> str:
         after_ts = parse_time(after) if after else 0
         reader = Reader(self.db_path)
         try:
-            cursor_ts, _ = reader.cursor(CURSOR)
-            audio_cursor = reader.audio_cursor(CURSOR)
+            cursor_ts, _ = reader.cursor(cursor_name)
+            audio_cursor = reader.audio_cursor(cursor_name)
             since = max(cursor_ts, after_ts)
-            rows = reader.pending_sessions(since, limit + 1)
-            audio = reader.pending_audio(audio_cursor, after_ts, limit + 1)
+            all_rows = reader.pending_sessions(since, limit + 1)
+            all_audio = reader.pending_audio(audio_cursor, after_ts, limit + 1)
             open_rows = reader.open_sessions()
             meetings = reader.meetings_between(since, now_ms() + 1)
         finally:
             reader.close()
 
-        more = len(rows) > limit or len(audio) > limit
-        rows_more = len(rows) > limit
-        rows, audio = rows[:limit], audio[:limit]
-        cursor_note = f"Cursor: {iso(cursor_ts)}" if cursor_ts else "Cursor: (sin revisar nunca)"
-        if not rows and not audio:
+        cursor_note = (
+            f"Cursor ({cursor_name}): {iso(cursor_ts)}"
+            if cursor_ts
+            else f"Cursor ({cursor_name}): (sin revisar nunca)"
+        )
+        if not all_rows and not all_audio:
             return "\n".join([cursor_note, "Nada pendiente."] + [_open_line(s) for s in open_rows])
 
+        explicit_cursor = cursor is not None and cursor_name != self.cursor
+        # Shrink the slice in memory until it fits the output budget, so that
+        # `up_to` matches exactly what was shown without re-querying SQLite.
+        cur_limit = limit
+        while True:
+            text = self._render_pending_slice(
+                cursor_name=cursor_name,
+                explicit_cursor=explicit_cursor,
+                cursor_note=cursor_note,
+                since=since,
+                all_rows=all_rows,
+                all_audio=all_audio,
+                open_rows=open_rows,
+                meetings=meetings,
+                cur_limit=cur_limit,
+            )
+            if len(text) <= self.cfg.max_output_chars or cur_limit <= 1:
+                return text
+            cur_limit = max(1, cur_limit * 3 // 4)
+
+    def _render_pending_slice(
+        self,
+        *,
+        cursor_name: str,
+        explicit_cursor: bool,
+        cursor_note: str,
+        since: int,
+        all_rows,
+        all_audio,
+        open_rows,
+        meetings,
+        cur_limit: int,
+    ) -> str:
+        rows_more = len(all_rows) > cur_limit
+        audio_more = len(all_audio) > cur_limit
+        more = rows_more or audio_more
+        rows = all_rows[:cur_limit]
+        audio = all_audio[:cur_limit]
+
+        caps: list[int] = []
         if rows_more:
-            up_to = rows[-1].end_ts
+            caps.append(_page_cap(all_rows, cur_limit))
+        if audio_more:
+            caps.append(_page_cap(all_audio, cur_limit))
+        if caps:
+            up_to = min(caps)
         else:
             up_to = max([r.end_ts for r in rows] + [a.end_ts for a in audio])
-        if len(audio) == limit and more:
-            up_to = min(up_to, max(a.end_ts for a in audio))
+
         shown_rows = [r for r in rows if r.end_ts <= up_to]
         shown_audio = [a for a in audio if a.end_ts <= up_to]
-        if len(shown_rows) < len(rows) or len(shown_audio) < len(audio):
+        if len(shown_rows) < len(all_rows) or len(shown_audio) < len(all_audio):
             more = True
 
         blocks = build_blocks(shown_rows, self.cfg.min_block_s * 1000)
@@ -244,7 +795,10 @@ class Tools:
                 f"Audio nuevo: {_plural(len(shown_audio), 'segmento')}"
                 f" en {_plural(len(spans), 'tramo')}"
             )
-        shown_meetings = [m for m in meetings if m.end_ts <= up_to and m.end_ts > since]
+        # Only finalised meetings belong in pending output; open ones are still running.
+        shown_meetings = [
+            m for m in meetings if m.closed and m.end_ts <= up_to and m.end_ts > since
+        ]
         body = render_lines(blocks, self.cfg, spans, self.excerpt_chars, shown_meetings)
         tail = []
         if shown_rows:
@@ -255,12 +809,13 @@ class Tools:
         tail += [_open_line(s) for s in open_rows]
         tail.append(f"up_to: {iso(up_to)}")
         if more:
+            extra = f", cursor='{cursor_name}'" if explicit_cursor else ""
             tail.append(
-                f"Hay más pendiente: get_pending(after='{iso(up_to)}') para la siguiente página"
-                " (no avanza el cursor)."
+                f"Hay más pendiente: get_pending(after='{iso(up_to)}'{extra})"
+                " para la siguiente página (no avanza el cursor)."
             )
         text = "\n".join(head + body + tail)
-        if len(text) > self.cfg.max_output_chars and limit <= 1:
+        if len(text) > self.cfg.max_output_chars and cur_limit <= 1:
             text = fit_output(head, body, tail, self.cfg.max_output_chars)
         return text
 
@@ -297,13 +852,32 @@ class Tools:
         lines += [g.render() for g in groups]
         return fit_output([], lines, [], self.cfg.max_output_chars)
 
-    def mark_processed(self, up_to: str) -> str:
+    def mark_processed(self, up_to: str, cursor: str | None = None) -> str:
+        try:
+            cursor_name = self._resolve_cursor(cursor)
+        except ValueError as exc:
+            return str(exc)
         if not self.db_path.exists():
             return NO_DATA
         target = parse_time(up_to)
-        result = advance_cursor(self.db_path, CURSOR, target, now_ms())
+        result = advance_cursor(self.db_path, cursor_name, target, now_ms())
         note = "" if result >= target else " (limitado a la sesión en curso o a la hora actual)"
-        return f"Cursor en {iso(result)}{note}."
+        return f"Cursor '{cursor_name}' en {iso(result)}{note}."
+
+
+def _page_cap(items, cur_limit: int) -> int:
+    """Largest `end_ts` in `items[:cur_limit]` that does not split an `end_ts` tie."""
+    boundary = items[cur_limit - 1].end_ts
+    if len(items) > cur_limit and items[cur_limit].end_ts == boundary:
+        for item in reversed(items[:cur_limit]):
+            if item.end_ts < boundary:
+                return item.end_ts
+    return boundary
+
+
+def _compact_excerpt(text: str, n: int) -> str:
+    clean = " ".join(text.split())
+    return clean if len(clean) <= n else clean[: n - 1] + "…"
 
 
 def _open_line(s) -> str:
@@ -312,6 +886,10 @@ def _open_line(s) -> str:
 
 def _plural(n: int, word: str) -> str:
     return f"{n} {word}" + ("" if n == 1 else "s")
+
+
+def _plural_es(n: int, singular: str, plural: str) -> str:
+    return f"{n} {singular if n == 1 else plural}"
 
 
 SEARCH_KINDS = {"all": None, "title": ("title",), "audio": ("audio",), "screen": ("ocr",)}
@@ -386,17 +964,22 @@ def _fts_query(text: str) -> str:
     return " ".join(terms) or '""'
 
 
-def build_server(settings: Settings):
+def build_server(settings: Settings, cursor: str = CURSOR):
     from mcp.server import MCPServer
 
+    resolved_cursor = validate_cursor(cursor)
     tools = Tools(
-        db_path=settings.paths.db, cfg=settings.timeline, excerpt_chars=settings.audio.excerpt_chars
+        db_path=settings.paths.db,
+        cfg=settings.timeline,
+        excerpt_chars=settings.audio.excerpt_chars,
+        cursor=resolved_cursor,
+        spool_dir=settings.paths.audio_spool,
     )
     server = MCPServer("memorylog", version=__version__, instructions=INSTRUCTIONS)
 
     @server.tool()
     def get_timeline(start: str, end: str | None = None, after: str | None = None) -> str:
-        """Activity between start and end: merged app blocks, audio excerpts and totals.
+        """Activity between start and end: merged app blocks, meetings, audio excerpts and totals.
 
         start/end: ISO 8601 ('2026-09-30T09:00') or a date ('2026-09-30' = whole day),
         local time. If end is omitted: whole day for a date, otherwise until now.
@@ -410,6 +993,7 @@ def build_server(settings: Settings):
         """Full audio transcripts between start and end (same time formats as get_timeline).
 
         Paginated like get_timeline (follow the `after` call printed at the end).
+        Includes a notice if audio chunks are still queued for transcription.
         """
         return tools.get_audio_transcript(start, end, after)
 
@@ -417,21 +1001,66 @@ def build_server(settings: Settings):
     def get_screen_text(start: str, end: str | None = None, after: str | None = None) -> str:
         """Text read (OCR) from the screenshots taken between start and end.
 
-        One line per screenshot with time, monitor and app; repeated screens are omitted
-        and each text is truncated. Verbose: prefer search, or a short range. Paginated
-        like get_timeline.
+        One line per screenshot with time, #id, monitor and app; repeated screens are omitted
+        and each text is truncated. Use get_screenshot_ocr(shot_id) for the full text of one
+        screenshot. Verbose: prefer search, or a short range. Paginated like get_timeline.
         """
         return tools.get_screen_text(start, end, after)
 
     @server.tool()
-    def get_pending(limit: int = 200, after: str | None = None) -> str:
-        """Activity and audio recorded after the 'claude' cursor. Does NOT advance the cursor.
+    def get_screenshot_ocr(shot_id: int) -> str:
+        """Full untruncated OCR text and metadata for a single screenshot ID (#id)."""
+        return tools.get_screenshot_ocr(shot_id)
+
+    @server.tool()
+    def get_meetings(start: str, end: str | None = None, after: str | None = None) -> str:
+        """Meetings detected between start and end, with ID, duration, app and audio preview.
+
+        Use get_meeting_transcript(meeting_id) to read the full transcript of one meeting.
+        """
+        return tools.get_meetings(start, end, after)
+
+    @server.tool()
+    def get_meeting_transcript(meeting_id: int, after: str | None = None) -> str:
+        """Full audio transcript for a specific meeting ID returned by get_meetings.
+
+        Paginated via `after` for long calls.
+        """
+        return tools.get_meeting_transcript(meeting_id, after)
+
+    @server.tool()
+    def get_context(ts: str, minutes: int = 5) -> str:
+        """Surrounding context (±minutes, 1-60) around an ISO 8601 timestamp `ts`.
+
+        Combines meetings, window blocks, full audio transcripts and OCR text in one call
+        (ideal for inspecting around a search hit).
+        """
+        return tools.get_context(ts, minutes)
+
+    @server.tool()
+    def get_stats(start: str, end: str | None = None, group_by: str = "app") -> str:
+        """Aggregated activity, meeting and audio stats between start and end.
+
+        group_by: 'app' (default, top applications and percentages), 'day' (one line per
+        calendar day) or 'hour' (activity by local hour of day).
+        """
+        return tools.get_stats(start, end, group_by)
+
+    @server.tool()
+    def get_status() -> str:
+        """Collector health (running/paused/idle/stopped), active meeting, spool & OCR queues."""
+        return tools.get_status()
+
+    @server.tool()
+    def get_pending(limit: int = 200, after: str | None = None, cursor: str | None = None) -> str:
+        """Activity and audio recorded after the cursor. Does NOT advance the cursor.
 
         limit: max raw window changes / audio segments per page (they are shown merged
         into fewer blocks). after: value from a previous page to fetch the next one.
+        cursor: optional cursor name (defaults to this server's configured cursor).
         The output ends with `up_to`; pass it to mark_processed once summarised.
         """
-        return tools.get_pending(limit, after)
+        return tools.get_pending(limit, after, cursor)
 
     @server.tool()
     def search(
@@ -446,17 +1075,21 @@ def build_server(settings: Settings):
         return tools.search(query, start, end, kind)
 
     @server.tool()
-    def mark_processed(up_to: str) -> str:
-        """Advance the 'claude' cursor to up_to (ISO 8601). Idempotent; never moves back."""
-        return tools.mark_processed(up_to)
+    def mark_processed(up_to: str, cursor: str | None = None) -> str:
+        """Advance the cursor to up_to (ISO 8601). Idempotent; never moves back.
+
+        cursor: optional cursor name (defaults to this server's configured cursor).
+        """
+        return tools.mark_processed(up_to, cursor)
 
     return server
 
 
-def run_mcp(settings: Settings) -> int:
+def run_mcp(settings: Settings, cursor: str = CURSOR) -> int:
     from memorylog.logging_setup import setup_logging
 
+    validate_cursor(cursor)
     setup_logging(settings.paths.logs, "mcp.log")
-    log.info("mcp server starting")
-    build_server(settings).run("stdio")
+    log.info("mcp server starting (cursor=%s)", cursor)
+    build_server(settings, cursor=cursor).run("stdio")
     return 0

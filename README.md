@@ -84,16 +84,20 @@ defecto comentados.
 ### Icono de la bandeja
 
 - **Verde con punto blanco**: grabando.
+- **Morado**: grabando durante una reunión activa (micrófono abierto).
 - **Gris con dos barras**: en pausa. No se lee la ventana activa, no se hacen capturas y
   se **liberan el micrófono y el audio del sistema**, así que Windows deja de mostrar el
   micrófono en uso. Al reanudar se vuelven a abrir. Lo mismo ocurre con el equipo
   bloqueado. La pausa queda registrada como `[en pausa]`.
 
-Menú: *Pausar/Reanudar captura* (también con un clic en el icono), *Abrir interfaz*,
-*Exportar Markdown ahora*, *Abrir carpeta de datos*, *Abrir configuración* y *Salir*.
+Menú: *Abrir interfaz* (también con doble clic en el icono), *Pausar* (`15 minutos`,
+`30 minutos`, `1 hora`, `Hasta reanudar`, con reanudación automática en las pausas con
+temporizador) / *Reanudar captura*, *Exportar Markdown ahora*, *Arrancar con Windows*,
+*Abrir carpeta de datos*, *Abrir configuración* y *Salir*. Las pausas, reanudaciones y
+exportaciones manuales muestran una breve notificación en la bandeja.
 
-**Atajo global de pausa**: `Ctrl+Alt+Shift+P` por defecto (`[hotkey] pause`). Si otra
-aplicación ya lo usa, se muestra un aviso en la bandeja.
+**Atajo global de pausa**: `Ctrl+Alt+Shift+P` por defecto (`[hotkey] pause`). Se valida
+al guardar `config.toml`; si otra aplicación ya lo usa, se muestra un aviso en la bandeja.
 
 ### Qué se registra
 
@@ -195,8 +199,9 @@ screen_processes = ["ms-teams.exe"]   # Teams nuevo; el clásico era "Teams.exe"
   los segmentos con poca probabilidad de ser voz.
 
 ```powershell
-uv run memorylog audio status                       # modelo y cola pendiente
-uv run memorylog audio benchmark grabacion.wav      # velocidad en tu equipo
+uv run memorylog audio status                                                  # modelo y cola pendiente
+uv run memorylog audio benchmark grabacion.wav                                 # velocidad (WAV PCM 16-bit)
+uv run memorylog audio benchmark grabacion.wav --model large-v3-turbo --threads 6
 uv run memorylog audio benchmark grabacion.wav --device cuda --compute-type float32
 ```
 
@@ -257,9 +262,11 @@ navegador:
 - Una CSP estricta impide scripts en línea y recursos externos. No se usa ningún CDN: todo
   se sirve en local.
 
-**GPU**: la MX130 de este equipo (compute capability 5.0) no admite int8 ni fp16, así que
-por defecto se usa la CPU. Para probar CUDA: `uv sync --extra cuda` (unos 1,5 GB de
-librerías) y `device = "cuda"`, `compute_type = "float32"`. Compara antes con `benchmark`.
+**GPU**: por defecto se usa la CPU (`int8`), que en equipos sin GPU NVIDIA (como portátiles
+con Intel Iris Xe) o con GPUs antiguas (p. ej. MX130 con compute capability 5.0, que solo
+admite `float32`) es la opción más práctica. Si tienes una GPU NVIDIA compatible con CUDA:
+`uv sync --extra cuda` (unos 1,5 GB de librerías) y `device = "cuda"`. Compara antes con
+`memorylog audio benchmark`.
 
 ## Datos
 
@@ -280,7 +287,7 @@ En `%LOCALAPPDATA%\memorylog\` (se puede cambiar con `[storage] data_dir`):
 (7 por defecto) y, si se conserva el audio, los WAV con más de `raw_audio_days`. Las
 sesiones, los títulos y las transcripciones se conservan.
 
-## Conexión con Claude (MCP)
+## Conexión con Claude y otros clientes (MCP)
 
 Regístralo una vez para todos tus proyectos:
 
@@ -288,25 +295,40 @@ Regístralo una vez para todos tus proyectos:
 claude mcp add --scope user memorylog -- C:\Git\memorylog\.venv\Scripts\python.exe -m memorylog mcp
 ```
 
-Se registra con `python.exe -m memorylog` y no con `memorylog.exe`. Cada sesión abierta
-de Claude mantiene en marcha su servidor MCP, y si este bloquea `memorylog.exe`, `uv sync`
-no puede actualizar el proyecto.
+Si conectas varios clientes MCP (por ejemplo, Claude Code, Claude Desktop y Antigravity),
+asigna a cada uno un cursor propio con `--cursor` (o la variable `MEMORYLOG_CURSOR`) para
+que `get_pending` y `mark_processed` no se pisen entre sí:
 
-El servidor solo lee la base de datos. Funciona aunque el colector no esté en marcha,
-pero entonces no hay datos nuevos.
+```powershell
+C:\Git\memorylog\.venv\Scripts\python.exe -m memorylog mcp --cursor antigravity
+```
+
+Se registra con `python.exe -m memorylog` y no con `memorylog.exe`. Cada sesión abierta
+mantiene en marcha su servidor MCP, y si este bloquea `memorylog.exe`, `uv sync` no puede
+actualizar el proyecto.
+
+El servidor solo lee la base de datos (salvo avanzar cursores). Funciona aunque el
+colector no esté en marcha, pero entonces no hay datos nuevos.
 
 | Herramienta | Qué hace |
 |---|---|
-| `get_timeline(start, end?, after?)` | Actividad del rango, fusionada en bloques por aplicación, con líneas `♪` de audio intercaladas y el tiempo total de cada aplicación. `start`/`end` en ISO 8601 o `AAAA-MM-DD` (día completo), en hora local. |
-| `get_audio_transcript(start, end?, after?)` | Texto completo del audio del rango, en párrafos por fuente y aplicación. |
-| `get_screen_text(start, end?, after?)` | Texto OCR de las capturas del rango: una línea por captura con hora, monitor y aplicación. Omite las repetidas y trunca cada texto a 600 caracteres. |
-| `get_pending(limit=200, after?)` | Lo registrado después del cursor `claude`, con extractos del audio nuevo. **No avanza el cursor.** La cabecera dice cuántos cambios de ventana hay y en cuántos bloques se muestran (`limit` cuenta los cambios). Termina con `up_to:` y, si hay más, indica el `after` para pedir la página siguiente. |
+| `get_timeline(start, end?, after?)` | Actividad del rango, fusionada en bloques por aplicación, con reuniones `📞`, líneas `♪` de audio intercaladas y totales. `start`/`end` en ISO 8601 o `AAAA-MM-DD` (día completo), en hora local. |
+| `get_meetings(start, end?, after?)` | Lista las reuniones detectadas en el rango con su `#id`, duración, aplicación, número de segmentos y extracto del audio. |
+| `get_meeting_transcript(meeting_id, after?)` | Transcripción completa de una reunión concreta (`#id` devuelto por `get_meetings`), paginada si es larga. |
+| `get_audio_transcript(start, end?, after?)` | Texto completo del audio del rango, en párrafos por fuente y aplicación. Avisa si quedan trozos pendientes de transcribir en cola. |
+| `get_screen_text(start, end?, after?)` | Texto OCR de las capturas del rango: una línea por captura con hora, `#id`, monitor y aplicación. Omite las repetidas y trunca cada texto a 600 caracteres. |
+| `get_screenshot_ocr(shot_id)` | Texto OCR completo (sin truncar) y metadatos de una captura concreta (`#id`). |
+| `get_context(ts, minutes=5)` | Contexto alrededor de un instante (`ts ± minutes`, 1–60): reuniones, bloques de ventana, audio completo y OCR más cercano en una sola llamada (ideal tras `search`). |
+| `get_stats(start, end?, group_by="app")` | Totales agregados de actividad, reuniones y audio agrupados por aplicación (`app`, con porcentajes), por día (`day`) o por hora local (`hour`). |
+| `get_status()` | Estado del colector (en marcha/en pausa/detenido y último latido), reunión activa, cola de audio pendiente y contadores de OCR. |
+| `get_pending(limit=200, after?, cursor?)` | Lo registrado después del cursor indicado (por defecto el del servidor), con extractos del audio nuevo. **No avanza el cursor.** Termina con `up_to:` y, si hay más, indica el `after` para la página siguiente. |
 | `search(query, start?, end?, kind?)` | Búsqueda de texto completo en títulos (🪟), transcripciones (♪) y texto de pantalla (🖼), sin distinguir tildes. `kind=title\|audio\|screen` filtra por tipo. Los resultados casi idénticos y seguidos se agrupan (`×N`). `term*` busca por prefijo. |
+| `mark_processed(up_to, cursor?)` | Avanza el cursor. Es idempotente, nunca retrocede y nunca supera la hora actual ni el inicio de la sesión en curso. El audio se marca por id, así que lo que se transcribe con retraso sigue apareciendo como pendiente. |
 
 **Paginación**: si un rango largo (por ejemplo, una semana) no cabe en una respuesta,
-`get_timeline`, `get_audio_transcript` y `get_screen_text` terminan con «Hay más…» y la
-llamada exacta con `after` que devuelve la página siguiente, sin cortar nada.
-| `mark_processed(up_to)` | Avanza el cursor. Es idempotente, nunca retrocede y nunca supera la hora actual ni el inicio de la sesión en curso. El audio se marca por id, así que lo que se transcribe con retraso sigue apareciendo como pendiente. |
+`get_timeline`, `get_meetings`, `get_meeting_transcript`, `get_audio_transcript` y
+`get_screen_text` terminan con «Hay más…» y la llamada exacta con `after` que devuelve
+la página siguiente, sin cortar nada.
 
 Flujo típico: *"¿Qué he hecho desde la última vez?"* → Claude llama a `get_pending`,
 resume y después llama a `mark_processed(up_to)`.
@@ -332,9 +354,9 @@ máximo 8000 caracteres (`[timeline] max_output_chars`); si hay más, se pagina.
 
 Cada 10 minutos (`[export] interval_min`) se regenera por completo `AAAA-MM-DD.md` del
 día actual. La escritura es atómica: se escribe en un temporal y se renombra. Después de
-medianoche también se cierra el fichero del día anterior. Cada fichero contiene una tabla
-de tiempo por aplicación, la línea de tiempo por bloques y una sección `## Audio` con las
-transcripciones completas.
+medianoche también se cierra el fichero del día anterior. Cada fichero contiene una tabla de tiempo por aplicación, una sección `## Reuniones` (si
+hubo llamadas detectadas), la línea de tiempo por bloques (con reuniones `📞` intercaladas)
+y una sección `## Audio` con las transcripciones completas.
 
 ## Abrirlo como una app
 
@@ -392,6 +414,19 @@ pendiente ocupa unos 1,9 MB por minuto con sonido y se borra al transcribirlo.
 
 El valor por defecto es 2: el pico baja a la mitad y solo tarda un 25 % más, y sigue siendo
 el doble de rápido que el tiempo real. El número de hilos no cambia la calidad.
+
+En un portátil más moderno (**Intel Core i7-1355U**, 10 núcleos / 12 hilos, 32 GB RAM,
+CPU `int8`, `beam_size = 5`, audio real de reunión de 172 s en español):
+
+| Modelo | Hilos | Carga | Factor de tiempo real (RTF) | RAM worker |
+|---|---|---|---|---|
+| `small` | 4 / 8 | 1–2 s | 0,49 / 0,31–0,35 | ~570 MB |
+| `large-v3-turbo` | 6 (prioridad baja) | ~3,6 s | ~0,89 | ~1,1 GB |
+| `large-v3-turbo` | 8 | 3,6–6,6 s | 0,54–0,95 | ~1,1 GB |
+
+En equipos con ≥16 GB de RAM, `large-v3-turbo` con `cpu_threads = 6` y
+`worker_idle_exit_s = 1800` mejora notablemente la precisión en jerga técnica y términos
+de negocio manteniéndose por debajo del tiempo real.
 
 OCR e interfaz:
 

@@ -11,12 +11,12 @@ uv sync                                   # install deps into .venv
 uv run pytest                             # tests (no real Win32/audio/model needed: fakes)
 uv run ruff check; uv run ruff format     # lint / format
 uv run memorylog daemon                   # collector + tray icon (blocks; Ctrl+C or tray "Salir")
-uv run memorylog mcp                      # MCP server on stdio (normally launched by Claude)
-uv run memorylog timeline [2026-09-30]    # print the compact timeline
+uv run memorylog mcp [--cursor NAME]      # MCP server on stdio (default cursor: MEMORYLOG_CURSOR or 'claude')
+uv run memorylog timeline [2026-09-30]    # print the compact timeline (--all for full day)
 uv run memorylog export [--date D]        # regenerate one day's Markdown
 uv run memorylog autostart on|off|status  # Startup-folder shortcut
 uv run memorylog audio download-model     # the ONLY network call (asks for confirmation)
-uv run memorylog audio status | benchmark FILE.wav [--device cuda --compute-type float32]
+uv run memorylog audio status | benchmark FILE.wav [--model M --threads N --device cuda --compute-type float32]
 uv run memorylog ui [--no-browser]        # web UI on 127.0.0.1 (port/token in <data>/ui.json)
 uv run memorylog ocr status               # OCR state counts and installed Windows OCR languages
 uv run python scripts/measure_idle.py --pid <PID> --seconds 600   # CPU/RAM of the daemon
@@ -36,7 +36,7 @@ Four processes; SQLite DB in WAL mode:
 
 - **Daemon** (`collector/app.py` DaemonApp + `collector/daemon.py` Collector): the ONLY
   writer of events. Threads: sampler (2 s), screenshots, OCR (`ocr/worker.py`, below-normal
-  thread priority), maintenance (retention daily, Markdown export), hotkey (Win32
+  thread priority), maintenance (retention + `Store.optimize()` daily, Markdown export), hotkey (Win32
   `RegisterHotKey`), audio capture + supervisor (`audio/service.py`), config watcher
   (reloads config.toml in-process every 10 s when it changes; invalid config is ignored
   and reported in the tray; `data_dir` changes need a restart). pystray owns the main
@@ -46,8 +46,12 @@ Four processes; SQLite DB in WAL mode:
   (`HF_HUB_OFFLINE=1`), writes `<key>.result.json` into the spool, never touches the DB,
   exits after `worker_idle_exit_s`.
 - **MCP server** (`mcp_server.py`, `mcp` 2.x `MCPServer`): opens the DB read-only
-  (`mode=ro`). Its only write is `advance_cursor` (cursor `claude`). Claude starts and kills
-  it at will, so it must never host capture. Tolerates older, unmigrated DBs.
+  (`mode=ro`). Its only write is `advance_cursor` (named cursors via `--cursor`,
+  `MEMORYLOG_CURSOR` or per-call `cursor`, default `claude`). Exposes 12 tools
+  (`get_timeline`, `get_audio_transcript`, `get_screen_text`, `get_screenshot_ocr`,
+  `get_meetings`, `get_meeting_transcript`, `get_context`, `get_stats`, `get_status`,
+  `get_pending`, `search`, `mark_processed`). Clients start and kill it at will, so it must
+  never host capture. Tolerates older, unmigrated v1–v4 DBs.
 - **Web UI** (`ui/server.py`, FastAPI + Jinja2, vanilla JS/SVG in `ui/static`): started on
   demand from the tray (`ui/launcher.py`), 127.0.0.1 only, exits when idle. Reads the DB
   read-only; its only write is config.toml via `ui/settings_io.py` (tomlkit, validated,
@@ -65,13 +69,16 @@ chunk if an excluded process sounded) -> `spool.py` (wav + json) -> worker -> `i
 Reading/rendering: `db/queries.py` -> `timeline.py` (blocks + `♪` audio spans, compact
 Spanish text) -> MCP / `export_md.py`.
 
-Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 3):
+Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 5):
 `window_sessions` (state: active|idle|locked|paused|excluded; non-active rows have NULL
 process/title), `screenshots` (`ocr_state`: none|pending|done|same|missing|error),
-`audio_segments` (UNIQUE(chunk_key, start_ts)), `cursors`
-(`last_ts` for sessions, `last_audio_id` for audio: transcription lags, so audio uses a
-contiguous id prefix), `search_fts` (FTS5, kind = title|audio|ocr). Timestamps are INTEGER
-epoch milliseconds; users see local time.
+`audio_segments` (UNIQUE(chunk_key, start_ts), `fts_rowid` for O(1) echo FTS deletion),
+`meetings` (v4: detected calls, app name only), `cursors` (`last_ts` for sessions,
+`last_audio_id` for audio: transcription lags, so audio uses a contiguous id prefix),
+`search_fts` (FTS5, kind = title|audio|ocr). v5 adds hot-path partial/composite indexes;
+connections set `PRAGMA cache_size=-16000` and `temp_store=MEMORY`; `Store.optimize()`
+runs daily `PRAGMA optimize`, passive WAL checkpoint, and FTS5 optimize. Timestamps are
+INTEGER epoch milliseconds; users see local time.
 
 ## Rules
 

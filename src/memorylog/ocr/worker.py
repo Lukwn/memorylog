@@ -7,6 +7,7 @@ import io
 import logging
 import queue
 import threading
+from collections import deque
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,7 +20,8 @@ from memorylog.ocr.engine import OcrEngine
 log = logging.getLogger(__name__)
 
 _THREAD_PRIORITY_BELOW_NORMAL = -1
-_QUEUE_SIZE = 4  # full-resolution images waiting in memory (~6 MB each)
+_QUEUE_SIZE = 10  # full-resolution images waiting in memory (~6 MB each)
+_DEDUP_HISTORY = 6  # recent unique OCR texts remembered per monitor (alt-tab LRU)
 _MIN_OCR_WIDTH = 2560  # stored 1280 px screenshots are enlarged x2 before OCR
 
 
@@ -86,11 +88,12 @@ class OcrWorker:
         self._cfg = cfg
         self._engine_factory = engine_factory
         self._engine: OcrEngine | None = None
-        self._last: dict[int, str | None] = {}
+        self._recent: dict[int, deque[str]] = {}
         self._priority_set = False
         self._queue: queue.Queue[tuple[int, int, Image.Image]] = queue.Queue(_QUEUE_SIZE)
         self._queued: set[int] = set()
         self._queued_lock = threading.Lock()
+        self._wake = threading.Event()
         self._broken = False
 
     def submit(self, shot_id: int, monitor: int, image: Image.Image) -> None:
@@ -101,19 +104,46 @@ class OcrWorker:
                 self._queued.add(shot_id)
             except queue.Full:
                 pass  # stays 'pending' in the database: OCR'd later from the file
+        self._wake.set()
+
+    def wake(self) -> None:
+        """Wake a sleeping OCR loop (e.g. on shutdown)."""
+        self._wake.set()
+
+    def wait(self, timeout: float) -> bool:
+        """Wait until new work is submitted, `wake()` is called, or `timeout` expires."""
+        return self._wake.wait(timeout)
+
+    def close(self) -> None:
+        """Release the underlying OCR engine and its resources (e.g. asyncio loop)."""
+        engine = self._engine
+        self._engine = None
+        if engine is not None:
+            close_fn = getattr(engine, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    log.debug("ocr engine close failed: %s", describe_error(exc))
 
     def _lower_priority(self) -> None:
         if self._priority_set:
             return
         self._priority_set = True
         try:
-            kernel32 = ctypes.windll.kernel32
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetCurrentThread.restype = wintypes.HANDLE
+            kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+            kernel32.SetThreadPriority.restype = wintypes.BOOL
             kernel32.SetThreadPriority(kernel32.GetCurrentThread(), _THREAD_PRIORITY_BELOW_NORMAL)
         except (AttributeError, OSError):
             pass
 
     def run_once(self, batch: int = 20) -> int:
         """OCR queued images, then up to `batch` pending files. Returns how many were handled."""
+        self._wake.clear()
         if self._broken:
             return 0
         try:
@@ -170,13 +200,23 @@ class OcrWorker:
             log.warning("ocr failed for a screenshot: %s", describe_error(exc))
             self._store.set_ocr_result(shot_id, "error")
             return "error"
-        if monitor not in self._last:
-            self._last[monitor] = self._store.last_ocr_text(monitor)
-        previous = self._last[monitor]
-        if text and previous and similarity(text, previous) >= self._cfg.similarity:
-            self._store.set_ocr_result(shot_id, "same")
-            return "same"
+        if monitor not in self._recent:
+            history: deque[str] = deque(maxlen=_DEDUP_HISTORY)
+            last = self._store.last_ocr_text(monitor)
+            if last:
+                history.append(last)
+            self._recent[monitor] = history
+        recent = self._recent[monitor]
+        if text:
+            for idx, prev in enumerate(recent):
+                if similarity(text, prev) >= self._cfg.similarity:
+                    # Refresh matched entry to most-recent position (LRU).
+                    matched = recent[idx]
+                    del recent[idx]
+                    recent.append(matched)
+                    self._store.set_ocr_result(shot_id, "same")
+                    return "same"
         self._store.set_ocr_result(shot_id, "done", text)
         if text:
-            self._last[monitor] = text
+            recent.append(text)
         return "done"

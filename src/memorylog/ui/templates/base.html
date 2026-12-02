@@ -17,7 +17,7 @@
       <a href="/status" class="{{ 'active' if nav == 'status' }}">Estado</a>
       <a href="/settings" class="{{ 'active' if nav == 'settings' }}">Ajustes</a>
     </nav>
-    <span id="status" class="status" title="Estado del colector"></span>
+    <a id="status" href="/status" class="status" title="Estado del colector"></a>
   </header>
   <main>
     {% block content %}{% endblock %}

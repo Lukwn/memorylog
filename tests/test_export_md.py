@@ -39,3 +39,36 @@ def test_export_regenerates_whole_file(store, tmp_path):
 
 def test_md_escape():
     assert md_escape("a|b *c* [d]") == "a\\|b \\*c\\* \\[d\\]"
+    assert md_escape("a|b *c* [d]", table=False) == "a|b \\*c\\* \\[d\\]"
+
+
+def test_export_includes_meetings_and_keeps_pipes_outside_tables(store, tmp_path):
+    a = store.open_session(T0, Activity("active", "code.exe", None, "a.py"))
+    store.close_session(a, T0 + 10 * MIN)
+    b = store.open_session(T0 + 10 * MIN, Activity("active", "code.exe", None, "b.py"))
+    store.close_session(b, T0 + 25 * MIN)
+    m1 = store.open_meeting(T0 + 5 * MIN, "Teams")
+    store.touch_meeting(m1, T0 + 20 * MIN, closed=True)
+    m2 = store.open_meeting(T0 + 30 * MIN, "Zoom")
+    store.touch_meeting(m2, T0 + 40 * MIN, closed=False)
+
+    dest = export_day(store.db_path, tmp_path / "md", date(2026, 9, 30), TimelineConfig())
+    text = dest.read_text(encoding="utf-8")
+
+    assert "## Reuniones" in text
+    assert "2 reuniones · total 25m" in text
+    assert "📞 Teams" in text
+    assert "📞 Zoom *(en curso)*" in text
+    assert "📞 reunión (Teams)" in text
+    # Multiple titles in timeline bullet use unescaped ` | ` (not ` \| `).
+    assert "b.py | a.py" in text
+    assert "b.py \\| a.py" not in text
+
+
+def test_export_day_with_only_meetings(store, tmp_path):
+    m = store.open_meeting(T0, "Teams")
+    store.touch_meeting(m, T0 + 15 * MIN, closed=True)
+    dest = export_day(store.db_path, tmp_path / "md", date(2026, 9, 30), TimelineConfig())
+    text = dest.read_text(encoding="utf-8")
+    assert "## Reuniones" in text
+    assert "Sin actividad registrada." not in text

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 
 def now_ms() -> int:
@@ -11,7 +11,8 @@ def now_ms() -> int:
 
 
 def to_local(ts: int) -> datetime:
-    return (datetime.fromtimestamp(ts // 1000) + timedelta(milliseconds=ts % 1000)).astimezone()
+    secs, ms = divmod(ts, 1000)
+    return (datetime.fromtimestamp(secs, tz=UTC) + timedelta(milliseconds=ms)).astimezone()
 
 
 def day_bounds(d: date) -> tuple[int, int]:

@@ -1,8 +1,18 @@
+from datetime import date
+
 from conftest import MIN, T0
 
 from memorylog.config import TimelineConfig
-from memorylog.models import SessionRow
-from memorylog.timeline import build_blocks, render_timeline, totals
+from memorylog.db.queries import MeetingRow
+from memorylog.models import AudioSegmentRow, SessionRow
+from memorylog.timeline import (
+    build_blocks,
+    render_header,
+    render_meeting_line,
+    render_timeline,
+    totals,
+)
+from memorylog.timeutil import day_bounds, to_local
 
 CFG = TimelineConfig()
 _ids = iter(range(1, 10_000))
@@ -90,3 +100,52 @@ def test_long_titles_truncated_and_output_capped():
     assert len(text) <= 2000
     assert "Hay más desde" in text
     assert "x" * 61 not in text
+
+
+def test_totals_merges_app_casing_and_keeps_dominant():
+    rows = [
+        row(0, 5, proc="code.exe"),
+        row(5, 25, proc="Code.exe"),
+        row(25, 30, proc="CODE.EXE"),
+    ]
+    apps, states = totals(rows)
+    assert apps == {"Code.exe": 30 * MIN}
+    assert states == {"active": 30 * MIN}
+
+
+def test_render_timeline_honors_excerpt_chars():
+    long_speech = "palabra " * 30
+    audio = [
+        AudioSegmentRow(
+            id=1,
+            start_ts=T0,
+            end_ts=T0 + MIN,
+            source="system",
+            source_process="ms-teams.exe",
+            transcript=long_speech.strip(),
+            language="es",
+            confidence=0.9,
+        )
+    ]
+    short_out = render_timeline([], T0, T0 + 5 * MIN, CFG, audio=audio, excerpt_chars=40)
+    long_out = render_timeline([], T0, T0 + 5 * MIN, CFG, audio=audio, excerpt_chars=200)
+    assert len(long_out) > len(short_out) + 100
+
+
+def test_render_meeting_line_marks_open():
+    closed = MeetingRow(1, T0, T0 + 15 * MIN, "Teams", True)
+    running = MeetingRow(2, T0, T0 + 15 * MIN, "Teams", False)
+    assert "(en curso)" not in render_meeting_line(closed)
+    assert render_meeting_line(running).endswith("(en curso)")
+
+
+def test_to_local_is_tz_aware_and_handles_epoch_zero():
+    dt0 = to_local(0)
+    assert dt0.tzinfo is not None
+    dt_ms = to_local(T0 + 456)
+    assert dt_ms.microsecond == 456_000
+
+
+def test_render_header_whole_day_on_dst_fallback():
+    start, end = day_bounds(date(2026, 10, 25))
+    assert render_header(start, end, {}) == "2026-10-25 00:00–24:00"
