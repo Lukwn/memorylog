@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Estado{% endblock %}
+{% block content %}
+<p class="muted">Se actualiza cada 5 segundos. <span id="updated"></span></p>
+<div class="cards">
+  <section class="card" id="card-collector">
+    <h2>Colector</h2>
+    <div class="big" id="collector-state"></div>
+    <dl id="collector-list"></dl>
+  </section>
+  <section class="card" id="card-audio">
+    <h2>Transcripción de audio</h2>
+    <div class="big" id="audio-state"></div>
+    <div class="progress"><div class="bar" id="audio-bar"></div></div>
+    <dl id="audio-list"></dl>
+  </section>
+  <section class="card" id="card-ocr">
+    <h2>Texto de pantalla (OCR)</h2>
+    <div class="big" id="ocr-state"></div>
+    <div class="progress"><div class="bar" id="ocr-bar"></div></div>
+    <dl id="ocr-list"></dl>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/status.js"></script>{% endblock %}

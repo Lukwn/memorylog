@@ -1,0 +1,94 @@
+# CLAUDE.md
+
+memorylog: local Windows 11 activity logger (foreground window, screenshots + OCR,
+system-audio transcripts) exposed to Claude through an MCP server (stdio), daily Markdown
+files and an on-demand local web UI. No AI API calls, no network, no telemetry.
+
+## Commands
+
+```powershell
+uv sync                                   # install deps into .venv
+uv run pytest                             # tests (no real Win32/audio/model needed: fakes)
+uv run ruff check; uv run ruff format     # lint / format
+uv run memorylog daemon                   # collector + tray icon (blocks; Ctrl+C or tray "Salir")
+uv run memorylog mcp                      # MCP server on stdio (normally launched by Claude)
+uv run memorylog timeline [2026-09-30]    # print the compact timeline
+uv run memorylog export [--date D]        # regenerate one day's Markdown
+uv run memorylog autostart on|off|status  # Startup-folder shortcut
+uv run memorylog audio download-model     # the ONLY network call (asks for confirmation)
+uv run memorylog audio status | benchmark FILE.wav [--device cuda --compute-type float32]
+uv run memorylog ui [--no-browser]        # web UI on 127.0.0.1 (port/token in <data>/ui.json)
+uv run memorylog ocr status               # OCR state counts and installed Windows OCR languages
+uv run python scripts/measure_idle.py --pid <PID> --seconds 600   # CPU/RAM of the daemon
+```
+
+`--config PATH` (before the subcommand) points to another config.toml; `[storage] data_dir`
+inside it redirects all data. Use this for manual tests so real data is not touched (link
+`<data_dir>/models/small` to the real model with a junction to avoid re-downloading).
+
+If `uv sync` fails with "memorylog.exe is being used by another process", an MCP server
+spawned by an open Claude session holds it. Register the MCP as
+`.venv\Scripts\python.exe -m memorylog mcp`, or install deps with `uv pip install` + `uv lock`.
+
+## Architecture
+
+Four processes; SQLite DB in WAL mode:
+
+- **Daemon** (`collector/app.py` DaemonApp + `collector/daemon.py` Collector): the ONLY
+  writer of events. Threads: sampler (2 s), screenshots, OCR (`ocr/worker.py`, below-normal
+  thread priority), maintenance (retention daily, Markdown export), hotkey (Win32
+  `RegisterHotKey`), audio capture + supervisor (`audio/service.py`), config watcher
+  (reloads config.toml in-process every 10 s when it changes; invalid config is ignored
+  and reported in the tray; `data_dir` changes need a restart). pystray owns the main
+  thread. Ctrl+C is handled with `SetConsoleCtrlHandler`.
+- **Audio worker** (`audio/worker.py`, `memorylog audio-worker`): low-priority subprocess
+  spawned by the daemon when the spool has chunks; loads faster-whisper from a local path
+  (`HF_HUB_OFFLINE=1`), writes `<key>.result.json` into the spool, never touches the DB,
+  exits after `worker_idle_exit_s`.
+- **MCP server** (`mcp_server.py`, `mcp` 2.x `MCPServer`): opens the DB read-only
+  (`mode=ro`). Its only write is `advance_cursor` (cursor `claude`). Claude starts and kills
+  it at will, so it must never host capture. Tolerates older, unmigrated DBs.
+- **Web UI** (`ui/server.py`, FastAPI + Jinja2, vanilla JS/SVG in `ui/static`): started on
+  demand from the tray (`ui/launcher.py`), 127.0.0.1 only, exits when idle. Reads the DB
+  read-only; its only write is config.toml via `ui/settings_io.py` (tomlkit, validated,
+  atomic). `ui/security.py`: URL token -> HttpOnly SameSite=Strict cookie, Host check,
+  CSRF header on POST, strict CSP (no inline scripts/styles attributes, no CDNs).
+
+Window flow: `probe.py` (Win32) -> `sessionizer.classify` -> `Sessionizer.observe` -> `db/store.py`.
+Screenshots: `screenshots.py` (mss -> resize -> pHash dedup -> JPEG, `ocr_state='pending'`)
+-> `ocr/worker.py` (Windows.Media.Ocr via pywinrt; line-Jaccard dedup vs previous text of
+the same monitor -> `same`; FTS kind `ocr`).
+Audio flow: `capture.py` (pyaudiowpatch loopback, float32) -> `resample.py` (16 kHz) ->
+`chunker.py` (energy gate, cut at silence, <=30 s) -> `attribution.py` (pycaw peaks; drop
+chunk if an excluded process sounded) -> `spool.py` (wav + json) -> worker -> `ingest.py`
+(`hallucinations.py` filter) -> `audio_segments` + FTS.
+Reading/rendering: `db/queries.py` -> `timeline.py` (blocks + `♪` audio spans, compact
+Spanish text) -> MCP / `export_md.py`.
+
+Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 3):
+`window_sessions` (state: active|idle|locked|paused|excluded; non-active rows have NULL
+process/title), `screenshots` (`ocr_state`: none|pending|done|same|missing|error),
+`audio_segments` (UNIQUE(chunk_key, start_ts)), `cursors`
+(`last_ts` for sessions, `last_audio_id` for audio: transcription lags, so audio uses a
+contiguous id prefix), `search_fts` (FTS5, kind = title|audio|ocr). Timestamps are INTEGER
+epoch milliseconds; users see local time.
+
+## Rules
+
+- **Privacy**: excluded windows persist nothing but an `excluded` session (no title, no
+  image, no FTS). Screenshots re-check the foreground window after grabbing. Audio chunks
+  during which an excluded process played are dropped before reaching disk. No audio is
+  captured while paused or locked.
+- **Logs never contain window titles, OCR or transcripts.** Log states, counters and
+  `describe_error(exc)` (type + location, never the message). The worker sets the
+  `faster_whisper` logger to WARNING.
+- Only loopback interfaces (the UI binds 127.0.0.1), no network calls except
+  `audio download-model`. UI JS must build DOM with textContent (no innerHTML with data).
+- A failing monitor/audio device/OCR/export must be logged and skipped; the daemon keeps running.
+- Keep Win32/audio behind protocols (`WindowProbe`, `ScreenGrabber`, `AudioSource`,
+  `PeakSampler`, transcriber callables) so logic stays testable with fakes.
+- Don't use `faster_whisper.decode_audio` (incompatible with PyAV 19); pass numpy arrays.
+- Code, identifiers and comments in English. README, CLI messages, tray menu and MCP
+  output text in Spanish.
+- No heavy dependencies without justifying them first (e.g. `imagehash` replaced by
+  `collector/phash.py`; `silero-vad`/PyTorch avoided by using faster-whisper's ONNX VAD).

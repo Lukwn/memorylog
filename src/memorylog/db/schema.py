@@ -1,0 +1,117 @@
+"""SQLite schema, migrations and connection helpers.
+
+All timestamps are INTEGER milliseconds since the Unix epoch (UTC).
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+STATES = ("active", "idle", "locked", "paused", "excluded")
+
+MIGRATIONS: dict[int, str] = {
+    1: f"""
+    CREATE TABLE window_sessions (
+        id INTEGER PRIMARY KEY,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK (state IN {STATES!r}),
+        process_name TEXT,
+        exe_path TEXT,
+        window_title TEXT,
+        closed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ix_ws_start ON window_sessions (start_ts);
+    CREATE INDEX ix_ws_end ON window_sessions (end_ts, id);
+
+    CREATE TABLE screenshots (
+        id INTEGER PRIMARY KEY,
+        ts INTEGER NOT NULL,
+        monitor INTEGER NOT NULL,
+        file_path TEXT,
+        phash TEXT NOT NULL,
+        window_session_id INTEGER REFERENCES window_sessions (id),
+        ocr_text TEXT
+    );
+    CREATE INDEX ix_ss_ts ON screenshots (ts);
+
+    CREATE TABLE cursors (
+        name TEXT PRIMARY KEY,
+        last_ts INTEGER NOT NULL,
+        last_id INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO cursors (name, last_ts, last_id) VALUES ('claude', 0, 0);
+
+    CREATE VIRTUAL TABLE search_fts USING fts5 (
+        kind UNINDEXED,
+        ref_id UNINDEXED,
+        ts UNINDEXED,
+        text,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    """,
+    2: """
+    CREATE TABLE audio_segments (
+        id INTEGER PRIMARY KEY,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('system', 'mic')),
+        source_process TEXT,
+        transcript TEXT NOT NULL,
+        language TEXT,
+        confidence REAL,
+        chunk_key TEXT NOT NULL,
+        UNIQUE (chunk_key, start_ts)
+    );
+    CREATE INDEX ix_as_start ON audio_segments (start_ts);
+    CREATE INDEX ix_as_end ON audio_segments (end_ts);
+
+    ALTER TABLE cursors ADD COLUMN last_audio_id INTEGER NOT NULL DEFAULT 0;
+    """,
+    3: """
+    -- none: taken before OCR existed; pending -> done | same | missing | error
+    ALTER TABLE screenshots ADD COLUMN ocr_state TEXT NOT NULL DEFAULT 'none';
+    CREATE INDEX ix_ss_ocr ON screenshots (ocr_state, id);
+    """,
+    4: """
+    -- Calls detected by the meeting detector (app name only, never a title).
+    CREATE TABLE meetings (
+        id INTEGER PRIMARY KEY,
+        start_ts INTEGER NOT NULL,
+        end_ts INTEGER NOT NULL,
+        app TEXT NOT NULL,
+        closed INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ix_meetings_start ON meetings (start_ts);
+    """,
+}
+
+OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
+
+SCHEMA_VERSION = max(MIGRATIONS)
+
+
+def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
+    if readonly:
+        conn = sqlite3.connect(
+            path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5, check_same_thread=False
+        )
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=5, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    for version in sorted(v for v in MIGRATIONS if v > current):
+        conn.executescript(
+            "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"
+        )
+    return conn.execute("PRAGMA user_version").fetchone()[0]

@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Semana{% endblock %}
+{% block content %}
+<section class="toolbar">
+  <button id="prev" type="button" title="Semana anterior (←)">◀</button>
+  <strong id="week-label"></strong>
+  <button id="next" type="button" title="Semana siguiente (→)">▶</button>
+  <button id="this-week" type="button">Esta semana</button>
+</section>
+<p class="hint muted">Cada fila es un día, en bloques de 5 minutos coloreados por la aplicación dominante; las franjas moradas son reuniones. Haz clic en un día para abrirlo.</p>
+<section id="summary" class="summary"></section>
+<div id="week" class="chart"></div>
+<div id="tooltip" class="tooltip" hidden></div>
+{% endblock %}
+{% block scripts %}<script src="/static/week.js"></script>{% endblock %}

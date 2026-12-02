@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% block title %}Día{% endblock %}
+{% block content %}
+<section class="toolbar">
+  <button id="prev" type="button" title="Día anterior (←)">◀</button>
+  <input id="date" type="date">
+  <button id="next" type="button" title="Día siguiente (→)">▶</button>
+  <button id="today" type="button">Hoy</button>
+  <div class="tabs" role="group" aria-label="Rango">
+    <button type="button" data-range="workday" class="tab" title="Tu jornada (Esc)">Jornada</button>
+    <button type="button" data-range="morning" class="tab">Mañana</button>
+    <button type="button" data-range="afternoon" class="tab">Tarde</button>
+    <button type="button" data-range="lasthour" class="tab">Última hora</button>
+    <button type="button" data-range="full" class="tab">Día completo</button>
+  </div>
+  <span id="range" class="muted"></span>
+</section>
+
+<p class="hint muted">Arrastra o usa la rueda para ampliar; clic en un instante para ver captura, texto y audio. Teclas: ← → día, + − zoom, Esc jornada.</p>
+
+<section id="summary" class="summary"></section>
+<div id="chart" class="chart"></div>
+<div id="hours" class="chart hours"></div>
+
+<section id="detail" class="detail" hidden>
+  <div class="detail-head">
+    <h2 id="detail-time"></h2>
+    <span id="detail-window" class="muted"></span>
+    <button id="detail-close" type="button" class="link">Cerrar</button>
+  </div>
+  <div class="detail-body">
+    <figure id="detail-shot"></figure>
+    <div class="detail-text">
+      <h3>Texto en pantalla</h3>
+      <pre id="detail-ocr" class="ocr"></pre>
+      <h3>Audio (±1 min)</h3>
+      <div id="detail-audio"></div>
+    </div>
+  </div>
+</section>
+
+<div class="tabs list-tabs" role="tablist">
+  <button type="button" data-list="blocks" class="tab">Bloques de trabajo</button>
+  <button type="button" data-list="audio" class="tab">Transcripción</button>
+</div>
+<section id="list" class="list"></section>
+
+<div id="tooltip" class="tooltip" hidden></div>
+{% endblock %}
+{% block scripts %}<script src="/static/day.js"></script>{% endblock %}

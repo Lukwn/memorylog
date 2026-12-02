@@ -1,0 +1,55 @@
+"""Time helpers. Storage is epoch milliseconds; users see local time."""
+
+from __future__ import annotations
+
+import time
+from datetime import date, datetime, timedelta
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def to_local(ts: int) -> datetime:
+    return (datetime.fromtimestamp(ts // 1000) + timedelta(milliseconds=ts % 1000)).astimezone()
+
+
+def day_bounds(d: date) -> tuple[int, int]:
+    start = datetime(d.year, d.month, d.day).astimezone()
+    end = (datetime(d.year, d.month, d.day) + timedelta(days=1)).astimezone()
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
+def parse_time(value: str, *, is_end: bool = False) -> int:
+    """Parse ISO 8601 or YYYY-MM-DD (local time when no offset is given).
+
+    A bare date means the start of that day, or the start of the next day
+    when `is_end` is true, so `("2026-09-30", "2026-09-30")` covers the whole day.
+    """
+    value = value.strip()
+    if len(value) == 10:
+        d = date.fromisoformat(value)
+        return day_bounds(d)[1 if is_end else 0]
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return round(dt.timestamp() * 1000)
+
+
+def iso(ts: int) -> str:
+    return to_local(ts).isoformat(timespec="milliseconds")
+
+
+def hm(ts: int) -> str:
+    return to_local(ts).strftime("%H:%M")
+
+
+def fmt_duration(ms: int) -> str:
+    s = max(0, round(ms / 1000))
+    if s < 60:
+        return f"{s}s"
+    m = round(s / 60)
+    if m < 60:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"

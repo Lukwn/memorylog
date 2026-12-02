@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf }}">
+  <title>memorylog · {% block title %}{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand">memorylog</span>
+    <nav>
+      <a href="/day" class="{{ 'active' if nav == 'day' }}">Día</a>
+      <a href="/week" class="{{ 'active' if nav == 'week' }}">Semana</a>
+      <a href="/search" class="{{ 'active' if nav == 'search' }}">Buscar</a>
+      <a href="/status" class="{{ 'active' if nav == 'status' }}">Estado</a>
+      <a href="/settings" class="{{ 'active' if nav == 'settings' }}">Ajustes</a>
+    </nav>
+    <span id="status" class="status" title="Estado del colector"></span>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+  <script src="/static/common.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

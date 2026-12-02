@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Ajustes{% endblock %}
+{% block content %}
+<p class="muted">Se guardan en <code id="config-path"></code>, conservando tus comentarios. El colector aplica los cambios solo en unos 10 segundos.</p>
+<form id="settings-form" class="settings"></form>
+<div class="save-bar">
+  <button id="save" type="button">Guardar</button>
+  <span id="save-result" role="status"></span>
+</div>
+{% endblock %}
+{% block scripts %}<script src="/static/settings.js"></script>{% endblock %}

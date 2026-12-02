@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Buscar{% endblock %}
+{% block content %}
+<form id="search-form" class="search-form">
+  <input id="q" type="search" placeholder="Palabras a buscar (todas deben aparecer; «term*» busca por prefijo)" required autofocus>
+  <select id="kind">
+    <option value="all">Todo</option>
+    <option value="title">Títulos de ventana</option>
+    <option value="audio">Audio</option>
+    <option value="ocr">Texto en pantalla</option>
+  </select>
+  <label>Desde <input id="start" type="date"></label>
+  <label>Hasta <input id="end" type="date"></label>
+  <button type="submit">Buscar</button>
+</form>
+<p id="count" class="muted"></p>
+<ol id="results" class="results"></ol>
+{% endblock %}
+{% block scripts %}<script src="/static/search.js"></script>{% endblock %}

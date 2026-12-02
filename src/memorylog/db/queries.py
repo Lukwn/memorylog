@@ -1,0 +1,390 @@
+"""Read API used by the MCP server and the Markdown exporter.
+
+The only write allowed outside the collector is advancing a cursor
+(`advance_cursor`), which uses its own short-lived read-write connection.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from memorylog.db.schema import connect
+from memorylog.models import AudioSegmentRow, SessionRow
+
+_SESSION_COLS = "id, start_ts, end_ts, state, process_name, exe_path, window_title, closed"
+_AUDIO_COLS = "id, start_ts, end_ts, source, source_process, transcript, language, confidence"
+
+
+def _row(r: sqlite3.Row) -> SessionRow:
+    return SessionRow(
+        id=r["id"],
+        start_ts=r["start_ts"],
+        end_ts=r["end_ts"],
+        state=r["state"],
+        process_name=r["process_name"],
+        exe_path=r["exe_path"],
+        window_title=r["window_title"],
+        closed=bool(r["closed"]),
+    )
+
+
+def _audio_row(r: sqlite3.Row) -> AudioSegmentRow:
+    return AudioSegmentRow(
+        id=r["id"],
+        start_ts=r["start_ts"],
+        end_ts=r["end_ts"],
+        source=r["source"],
+        source_process=r["source_process"],
+        transcript=r["transcript"],
+        language=r["language"],
+        confidence=r["confidence"],
+    )
+
+
+@dataclass(frozen=True)
+class ScreenshotRow:
+    id: int
+    ts: int
+    monitor: int
+    file_path: str | None
+    ocr_state: str
+    ocr_text: str | None
+    process_name: str | None
+    window_title: str | None
+
+
+def _shot_row(r: sqlite3.Row) -> ScreenshotRow:
+    return ScreenshotRow(
+        id=r["id"],
+        ts=r["ts"],
+        monitor=r["monitor"],
+        file_path=r["file_path"],
+        ocr_state=r["ocr_state"],
+        ocr_text=r["ocr_text"],
+        process_name=r["process_name"],
+        window_title=r["window_title"],
+    )
+
+
+@dataclass(frozen=True)
+class MeetingRow:
+    id: int
+    start_ts: int
+    end_ts: int
+    app: str
+    closed: bool
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, self.end_ts - self.start_ts)
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    kind: str
+    ts: int
+    session: SessionRow | None
+    audio: AudioSegmentRow | None
+    snippet: str
+    shot: ScreenshotRow | None = None
+
+
+class Reader:
+    def __init__(self, db_path: Path) -> None:
+        self._conn = connect(db_path, readonly=True)
+        # The daemon migrates the schema; until it runs, older databases lack columns.
+        version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        self._has_audio = version >= 2
+        self._has_ocr = version >= 3
+        self._has_meetings = version >= 4
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def sessions_between(self, start_ts: int, end_ts: int) -> list[SessionRow]:
+        """Sessions overlapping [start_ts, end_ts), including the open one."""
+        rows = self._conn.execute(
+            f"SELECT {_SESSION_COLS} FROM window_sessions"
+            " WHERE start_ts < ? AND end_ts > ? ORDER BY start_ts, id",
+            (end_ts, start_ts),
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def pending_sessions(self, after_ts: int, limit: int) -> list[SessionRow]:
+        """Closed sessions with end_ts > after_ts, oldest first."""
+        rows = self._conn.execute(
+            f"SELECT {_SESSION_COLS} FROM window_sessions"
+            " WHERE closed = 1 AND end_ts > ? ORDER BY end_ts, id LIMIT ?",
+            (after_ts, limit),
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def open_sessions(self) -> list[SessionRow]:
+        rows = self._conn.execute(
+            f"SELECT {_SESSION_COLS} FROM window_sessions WHERE closed = 0 ORDER BY start_ts"
+        ).fetchall()
+        return [_row(r) for r in rows]
+
+    def meetings_between(self, start_ts: int, end_ts: int) -> list[MeetingRow]:
+        if not self._has_meetings:
+            return []
+        rows = self._conn.execute(
+            "SELECT id, start_ts, end_ts, app, closed FROM meetings"
+            " WHERE start_ts < ? AND end_ts > ? ORDER BY start_ts",
+            (end_ts, start_ts),
+        ).fetchall()
+        return [
+            MeetingRow(r["id"], r["start_ts"], r["end_ts"], r["app"], bool(r["closed"]))
+            for r in rows
+        ]
+
+    def audio_between(self, start_ts: int, end_ts: int) -> list[AudioSegmentRow]:
+        if not self._has_audio:
+            return []
+        rows = self._conn.execute(
+            f"SELECT {_AUDIO_COLS} FROM audio_segments"
+            " WHERE start_ts < ? AND end_ts > ? ORDER BY start_ts, id",
+            (end_ts, start_ts),
+        ).fetchall()
+        return [_audio_row(r) for r in rows]
+
+    def pending_audio(self, after_id: int, after_ts: int, limit: int) -> list[AudioSegmentRow]:
+        """Audio segments not yet processed (by id: transcription lags behind capture)."""
+        if not self._has_audio:
+            return []
+        rows = self._conn.execute(
+            f"SELECT {_AUDIO_COLS} FROM audio_segments"
+            " WHERE id > ? AND end_ts > ? ORDER BY start_ts, id LIMIT ?",
+            (after_id, after_ts, limit),
+        ).fetchall()
+        return [_audio_row(r) for r in rows]
+
+    def cursor(self, name: str) -> tuple[int, int]:
+        row = self._conn.execute(
+            "SELECT last_ts, last_id FROM cursors WHERE name = ?", (name,)
+        ).fetchone()
+        return (row["last_ts"], row["last_id"]) if row else (0, 0)
+
+    def audio_cursor(self, name: str) -> int:
+        if not self._has_audio:
+            return 0
+        row = self._conn.execute(
+            "SELECT last_audio_id FROM cursors WHERE name = ?", (name,)
+        ).fetchone()
+        return row["last_audio_id"] if row else 0
+
+    # -- screenshots / OCR ------------------------------------------------------
+
+    def screenshots_between(self, start_ts: int, end_ts: int) -> list[ScreenshotRow]:
+        state = "s.ocr_state" if self._has_ocr else "'none'"
+        rows = self._conn.execute(
+            f"SELECT s.id, s.ts, s.monitor, s.file_path, {state} AS ocr_state, s.ocr_text,"
+            " w.process_name, w.window_title"
+            " FROM screenshots s LEFT JOIN window_sessions w ON w.id = s.window_session_id"
+            " WHERE s.ts >= ? AND s.ts < ? ORDER BY s.ts, s.id",
+            (start_ts, end_ts),
+        ).fetchall()
+        return [_shot_row(r) for r in rows]
+
+    def screenshot(self, shot_id: int) -> ScreenshotRow | None:
+        state = "s.ocr_state" if self._has_ocr else "'none'"
+        r = self._conn.execute(
+            f"SELECT s.id, s.ts, s.monitor, s.file_path, {state} AS ocr_state, s.ocr_text,"
+            " w.process_name, w.window_title"
+            " FROM screenshots s LEFT JOIN window_sessions w ON w.id = s.window_session_id"
+            " WHERE s.id = ?",
+            (shot_id,),
+        ).fetchone()
+        return _shot_row(r) if r else None
+
+    def screenshot_at(self, ts: int, max_age_ms: int = 120_000) -> ScreenshotRow | None:
+        """Latest screenshot taken at or before ts (within max_age_ms)."""
+        r = self._conn.execute(
+            "SELECT id FROM screenshots WHERE ts <= ? AND ts >= ? ORDER BY ts DESC, id DESC",
+            (ts, ts - max_age_ms),
+        ).fetchone()
+        return self.screenshot(r["id"]) if r else None
+
+    def last_text_before(self, shot: ScreenshotRow) -> str | None:
+        """For a screenshot marked 'same', the text it repeats."""
+        if not self._has_ocr:
+            return None
+        r = self._conn.execute(
+            "SELECT ocr_text FROM screenshots WHERE monitor = ? AND id < ?"
+            " AND ocr_state = 'done' ORDER BY id DESC LIMIT 1",
+            (shot.monitor, shot.id),
+        ).fetchone()
+        return r["ocr_text"] if r else None
+
+    def ocr_counts(self) -> dict[str, int]:
+        if not self._has_ocr:
+            return {}
+        rows = self._conn.execute(
+            "SELECT ocr_state, count(*) AS n FROM screenshots GROUP BY ocr_state"
+        ).fetchall()
+        return {r["ocr_state"]: r["n"] for r in rows}
+
+    def ocr_stats(self, since_ts: int) -> dict:
+        if not self._has_ocr:
+            return {"counts": {}, "last_hour": 0, "last_ts": None, "oldest_pending_ts": None}
+        last_hour = self._conn.execute(
+            "SELECT count(*) FROM screenshots WHERE ts >= ? AND ocr_state IN ('done', 'same')",
+            (since_ts,),
+        ).fetchone()[0]
+        last_ts = self._conn.execute(
+            "SELECT MAX(ts) FROM screenshots WHERE ocr_state IN ('done', 'same')"
+        ).fetchone()[0]
+        oldest_pending = self._conn.execute(
+            "SELECT MIN(ts) FROM screenshots WHERE ocr_state = 'pending'"
+        ).fetchone()[0]
+        return {
+            "counts": self.ocr_counts(),
+            "last_hour": last_hour,
+            "last_ts": last_ts,
+            "oldest_pending_ts": oldest_pending,
+        }
+
+    def audio_stats(self, since_ts: int) -> dict:
+        if not self._has_audio:
+            return {"segments_last_hour": 0, "speech_seconds_last_hour": 0, "last_ts": None}
+        row = self._conn.execute(
+            "SELECT count(*), COALESCE(SUM(end_ts - start_ts), 0) FROM audio_segments"
+            " WHERE start_ts >= ?",
+            (since_ts,),
+        ).fetchone()
+        last = self._conn.execute("SELECT MAX(end_ts) FROM audio_segments").fetchone()[0]
+        return {
+            "segments_last_hour": row[0],
+            "speech_seconds_last_hour": round(row[1] / 1000),
+            "last_ts": last,
+        }
+
+    def session_at(self, ts: int) -> SessionRow | None:
+        r = self._conn.execute(
+            f"SELECT {_SESSION_COLS} FROM window_sessions"
+            " WHERE start_ts <= ? AND end_ts >= ? ORDER BY start_ts DESC LIMIT 1",
+            (ts, ts),
+        ).fetchone()
+        return _row(r) if r else None
+
+    def last_activity_ts(self) -> int | None:
+        r = self._conn.execute("SELECT MAX(end_ts) FROM window_sessions").fetchone()
+        return r[0]
+
+    # -- search -----------------------------------------------------------------
+
+    def search(
+        self,
+        query: str,
+        start_ts: int | None,
+        end_ts: int | None,
+        limit: int,
+        kinds: tuple[str, ...] | None = None,
+    ) -> list[SearchHit]:
+        sql = (
+            "SELECT f.kind, f.ts, f.ref_id,"
+            " snippet(search_fts, 3, '[', ']', '…', 12) AS snip"
+            " FROM search_fts f WHERE search_fts MATCH ?"
+        )
+        params: list[object] = [query]
+        if kinds:
+            sql += f" AND f.kind IN ({','.join('?' * len(kinds))})"
+            params.extend(kinds)
+        if start_ts is not None:
+            sql += " AND f.ts >= ?"
+            params.append(start_ts)
+        if end_ts is not None:
+            sql += " AND f.ts < ?"
+            params.append(end_ts)
+        sql += " ORDER BY f.ts DESC LIMIT ?"
+        params.append(limit)
+        hits = []
+        for r in self._conn.execute(sql, params).fetchall():
+            session = audio = shot = None
+            if r["kind"] == "title":
+                s = self._conn.execute(
+                    f"SELECT {_SESSION_COLS} FROM window_sessions WHERE id = ?", (r["ref_id"],)
+                ).fetchone()
+                session = _row(s) if s else None
+            elif r["kind"] == "audio":
+                a = self._conn.execute(
+                    f"SELECT {_AUDIO_COLS} FROM audio_segments WHERE id = ?", (r["ref_id"],)
+                ).fetchone()
+                audio = _audio_row(a) if a else None
+            elif r["kind"] == "ocr":
+                shot = self.screenshot(r["ref_id"])
+            hits.append(
+                SearchHit(
+                    kind=r["kind"],
+                    ts=r["ts"],
+                    session=session,
+                    audio=audio,
+                    snippet=r["snip"],
+                    shot=shot,
+                )
+            )
+        return hits
+
+
+def advance_cursor(db_path: Path, name: str, up_to_ts: int, now_ts: int) -> int:
+    """Move a cursor forward; idempotent and never moves backwards.
+
+    Sessions: the target is clamped to `now` and to the start of any still-open
+    session, so a session that is later trimmed (e.g. backdated idle) is never skipped.
+    Audio: tracked by id because transcription lags behind capture; the cursor
+    covers the longest run of ids whose segments all end before the target
+    (clamped to `now` only). Segments transcribed later get higher ids and stay pending.
+    Returns the resulting session cursor timestamp.
+    """
+    conn = connect(db_path)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            has_audio = conn.execute("PRAGMA user_version").fetchone()[0] >= 2
+            row = conn.execute("SELECT * FROM cursors WHERE name = ?", (name,)).fetchone()
+            current = row["last_ts"] if row else 0
+            current_audio = row["last_audio_id"] if row and has_audio else 0
+            limit = now_ts
+            open_start = conn.execute(
+                "SELECT MIN(start_ts) FROM window_sessions WHERE closed = 0"
+            ).fetchone()[0]
+            if open_start is not None:
+                limit = min(limit, open_start)
+            target = max(current, min(up_to_ts, limit))
+            last_id = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM window_sessions WHERE closed = 1 AND end_ts <= ?",
+                (target,),
+            ).fetchone()[0]
+            if not has_audio:
+                conn.execute(
+                    "INSERT INTO cursors (name, last_ts, last_id) VALUES (?, ?, ?)"
+                    " ON CONFLICT (name) DO UPDATE SET last_ts = excluded.last_ts,"
+                    " last_id = excluded.last_id",
+                    (name, target, last_id),
+                )
+                return target
+            # Contiguous id prefix: stop right before the first segment that ends
+            # after the target, so ids and end times need not be in the same order.
+            audio_target = min(up_to_ts, now_ts)
+            first_later = conn.execute(
+                "SELECT MIN(id) FROM audio_segments WHERE id > ? AND end_ts > ?",
+                (current_audio, audio_target),
+            ).fetchone()[0]
+            if first_later is None:
+                prefix_end = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) FROM audio_segments"
+                ).fetchone()[0]
+            else:
+                prefix_end = first_later - 1
+            last_audio_id = max(current_audio, prefix_end)
+            conn.execute(
+                "INSERT INTO cursors (name, last_ts, last_id, last_audio_id) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (name) DO UPDATE SET last_ts = excluded.last_ts,"
+                " last_id = excluded.last_id, last_audio_id = excluded.last_audio_id",
+                (name, target, last_id, last_audio_id),
+            )
+            return target
+    finally:
+        conn.close()
