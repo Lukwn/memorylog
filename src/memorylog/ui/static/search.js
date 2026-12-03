@@ -60,12 +60,16 @@ function appendHits(hits) {
   }
 }
 
-function updateCount(sort) {
+function updateCount(sort, mode) {
   if (!sState.shown) {
     countEl.textContent = "Sin resultados.";
     return;
   }
-  const orderText = sort === "relevance" ? "por relevancia" : "más recientes primero";
+  const orderText = mode === "semantic"
+    ? "por similitud"
+    : mode === "hybrid"
+      ? "relevancia híbrida"
+      : sort === "relevance" ? "por relevancia" : "más recientes primero";
   const rawNote = sState.rawTotal > sState.shown ? ` (${sState.rawTotal} coincidencias agrupadas)` : "";
   const moreNote = sState.hasMore ? " · hay más" : "";
   countEl.textContent = `${sState.shown} resultado${sState.shown === 1 ? "" : "s"}${rawNote} (${orderText})${moreNote}`;
@@ -97,7 +101,7 @@ async function fetchPage(append) {
     sState.nextAfter = Array.isArray(body) ? null : body.next_after;
     sState.nextOffset = Array.isArray(body) ? 0 : (body.next_offset || 0);
     loadMoreBtn.hidden = !sState.hasMore;
-    updateCount(sort);
+    updateCount(sort, mode);
   } catch (e) {
     countEl.textContent = e.message;
     loadMoreBtn.hidden = true;

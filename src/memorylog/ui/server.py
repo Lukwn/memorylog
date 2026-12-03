@@ -453,14 +453,16 @@ def create_app(
         return app.state.settings
 
     def _semantic_embedder():
-        if app.state.semantic_embedder is not None:
-            return app.state.semantic_embedder
         live = current_settings()
         if not live.semantic.enabled:
             return None
+        cached = app.state.semantic_embedder
+        if cached is not None and getattr(cached, "model_name", None) == live.semantic.model:
+            return cached
         from memorylog import search_semantic
 
         if not search_semantic.is_semantic_model_present(paths.models, live.semantic.model):
+            app.state.semantic_embedder = None
             return None
         app.state.semantic_embedder = search_semantic.OnnxTextEmbedder(
             search_semantic.semantic_model_dir(paths.models, live.semantic.model),
@@ -1020,10 +1022,10 @@ def create_app(
         from memorylog import search_semantic
 
         live = current_settings()
+        cached = app.state.semantic_embedder
         present = (
-            app.state.semantic_embedder is not None
-            or search_semantic.is_semantic_model_present(paths.models, live.semantic.model)
-        )
+            cached is not None and getattr(cached, "model_name", None) == live.semantic.model
+        ) or search_semantic.is_semantic_model_present(paths.models, live.semantic.model)
         stats = search_semantic.semantic_stats(paths.db, live.semantic.model)
         return {
             "enabled": live.semantic.enabled,
@@ -1320,6 +1322,11 @@ def create_app(
                 },
                 status_code=422,
             )
+        if (
+            validated.semantic.model != app.state.settings.semantic.model
+            or not validated.semantic.enabled
+        ):
+            app.state.semantic_embedder = None
         app.state.settings = validated
         return {"ok": True}
 
