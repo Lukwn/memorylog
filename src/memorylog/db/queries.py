@@ -105,6 +105,7 @@ class SearchHit:
     audio: AudioSegmentRow | None
     snippet: str
     shot: ScreenshotRow | None = None
+    meeting: MeetingRow | None = None
 
 
 class Reader:
@@ -118,6 +119,7 @@ class Reader:
         self._has_meetings = version >= 4
         self._has_meeting_meta = version >= 6
         self._has_speakers = version >= 7
+        self._has_semantic = version >= 8
 
     def close(self) -> None:
         self._conn.close()
@@ -234,6 +236,11 @@ class Reader:
             if self._has_speakers
             else 0
         )
+        sem_count = (
+            self._conn.execute("SELECT count(*) FROM semantic_embeddings").fetchone()[0]
+            if self._has_semantic
+            else 0
+        )
         fts_count = self._conn.execute("SELECT count(*) FROM search_fts").fetchone()[0]
         cur_count = self._conn.execute("SELECT count(*) FROM cursors").fetchone()[0]
         earliest, latest = ws_row[1], ws_row[2]
@@ -252,6 +259,7 @@ class Reader:
             "audio_segments": as_count,
             "meetings": m_count,
             "speakers": spk_count,
+            "semantic_embeddings": sem_count,
             "search_fts": fts_count,
             "cursors": cur_count,
             "earliest_ts": earliest,

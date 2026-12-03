@@ -354,3 +354,49 @@ async function openSpeakerPicker(opts) {
   document.body.append(backdrop);
   if (!existingSel.value) newInput.focus();
 }
+
+let activeAudio = null;
+let activeClipBtn = null;
+
+function stopActiveClip() {
+  if (activeAudio) {
+    activeAudio.pause();
+    activeAudio.src = "";
+    activeAudio = null;
+  }
+  if (activeClipBtn) {
+    activeClipBtn.textContent = "▶";
+    activeClipBtn.classList.remove("playing");
+    activeClipBtn = null;
+  }
+}
+
+function makeClipButton(clipId) {
+  if (!clipId) return null;
+  const btn = el("button", {
+    type: "button",
+    class: "clip-btn",
+    title: "Escuchar fragmento de voz",
+    text: "▶",
+  });
+  btn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (activeClipBtn === btn) {
+      stopActiveClip();
+      return;
+    }
+    stopActiveClip();
+    const audio = new Audio(`/clip/${encodeURIComponent(String(clipId))}`);
+    activeAudio = audio;
+    activeClipBtn = btn;
+    btn.textContent = "⏹";
+    btn.classList.add("playing");
+    const reset = () => {
+      if (activeClipBtn === btn) stopActiveClip();
+    };
+    audio.addEventListener("ended", reset);
+    audio.addEventListener("error", reset);
+    audio.play().catch(reset);
+  });
+  return btn;
+}

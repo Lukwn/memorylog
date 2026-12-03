@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from tomlkit.exceptions import TOMLKitError
 
 from memorylog.audio import speakers as spk_audio
+from memorylog.audio.clips import available_clip_ids
 from memorylog.audio.hallucinations import normalise
 from memorylog.audio.spool import Spool
 from memorylog.config import Settings
@@ -207,17 +208,31 @@ def disk_usage(paths) -> dict[str, int]:
     screenshots_bytes = _dir_bytes(paths.screenshots)
     audio_spool_bytes = _dir_bytes(paths.audio_spool)
     audio_archive_bytes = _dir_bytes(paths.audio_archive)
+    voice_clips_bytes = _dir_bytes(paths.voice_clips)
     models_bytes = _dir_bytes(paths.models)
     return {
         "db_bytes": db_bytes,
         "screenshots_bytes": screenshots_bytes,
         "audio_spool_bytes": audio_spool_bytes,
         "audio_archive_bytes": audio_archive_bytes,
+        "voice_clips_bytes": voice_clips_bytes,
         "models_bytes": models_bytes,
         "total_bytes": (
-            db_bytes + screenshots_bytes + audio_spool_bytes + audio_archive_bytes + models_bytes
+            db_bytes
+            + screenshots_bytes
+            + audio_spool_bytes
+            + audio_archive_bytes
+            + voice_clips_bytes
+            + models_bytes
         ),
     }
+
+
+def _first_clip_id(segment_ids: list[int], clip_ids: set[int]) -> int | None:
+    for sid in segment_ids:
+        if sid in clip_ids:
+            return sid
+    return None
 
 
 def _meeting_dict(m, *, segment_count: int | None = None, speech_ms: int | None = None) -> dict:
@@ -297,10 +312,26 @@ def _hit_who(h) -> str | None:
         return "micrófono" if h.audio.source == "mic" else h.audio.source_process
     if h.shot is not None:
         return h.shot.process_name
+    if getattr(h, "meeting", None) is not None:
+        return h.meeting.service or h.meeting.app
     return None
 
 
-def _group_search_hits(hits: list, *, sort: str, grouped: bool) -> list[dict]:
+def _hit_sem_key(h) -> tuple[str, int]:
+    if h.audio is not None:
+        return ("audio", h.audio.id)
+    if getattr(h, "meeting", None) is not None:
+        return ("meeting", h.meeting.id)
+    return (h.kind, h.ts)
+
+
+def _group_search_hits(
+    hits: list,
+    *,
+    sort: str,
+    grouped: bool,
+    scores: dict[tuple[str, int], float] | None = None,
+) -> list[dict]:
     """Serialize search hits and optionally collapse consecutive near-identical hits."""
     out: list[dict] = []
     for h in hits:
@@ -321,21 +352,26 @@ def _group_search_hits(hits: list, *, sort: str, grouped: bool) -> list[dict]:
             prev["end_time"] = f"{to_local(prev['last_ts']):%H:%M}"
             continue
         dt = to_local(h.ts)
-        out.append(
-            {
-                "kind": h.kind,
-                "ts": h.ts,
-                "first_ts": h.ts,
-                "last_ts": h.ts,
-                "date": f"{dt:%Y-%m-%d}",
-                "time": f"{dt:%H:%M}",
-                "end_time": f"{dt:%H:%M}",
-                "who": who,
-                "snippet": h.snippet,
-                "count": 1,
-                "_norm": norm,
-            }
-        )
+        item = {
+            "kind": h.kind,
+            "ts": h.ts,
+            "first_ts": h.ts,
+            "last_ts": h.ts,
+            "date": f"{dt:%Y-%m-%d}",
+            "time": f"{dt:%H:%M}",
+            "end_time": f"{dt:%H:%M}",
+            "who": who,
+            "snippet": h.snippet,
+            "count": 1,
+            "_norm": norm,
+        }
+        if getattr(h, "meeting", None) is not None:
+            item["meeting_id"] = h.meeting.id
+        if scores is not None:
+            sc = scores.get(_hit_sem_key(h))
+            if sc is not None:
+                item["score"] = round(float(sc), 3)
+        out.append(item)
     for item in out:
         item.pop("_norm", None)
     return out
@@ -410,10 +446,28 @@ def create_app(
     templates = Jinja2Templates(directory=str(HERE / "templates"))
     app.mount("/static", StaticFiles(directory=str(HERE / "static")), name="static")
     app.state.settings = settings
+    app.state.semantic_embedder = None
     paths = settings.paths
 
     def current_settings() -> Settings:
         return app.state.settings
+
+    def _semantic_embedder():
+        if app.state.semantic_embedder is not None:
+            return app.state.semantic_embedder
+        live = current_settings()
+        if not live.semantic.enabled:
+            return None
+        from memorylog import search_semantic
+
+        if not search_semantic.is_semantic_model_present(paths.models, live.semantic.model):
+            return None
+        app.state.semantic_embedder = search_semantic.OnnxTextEmbedder(
+            search_semantic.semantic_model_dir(paths.models, live.semantic.model),
+            live.semantic.model,
+            cpu_threads=live.audio.cpu_threads,
+        )
+        return app.state.semantic_embedder
 
     def reader() -> Reader:
         if not paths.db.exists():
@@ -592,6 +646,7 @@ def create_app(
                 }
             )
         app_totals, state_totals = totals(sessions)
+        clip_ids = available_clip_ids(paths.voice_clips)
         return {
             "date": d.isoformat(),
             "start": start,
@@ -609,6 +664,7 @@ def create_app(
                     "speaker_name": s.speaker_name,
                     "segment_ids": s.segment_ids,
                     "has_embedding": s.has_embedding,
+                    "clip_id": _first_clip_id(s.segment_ids, clip_ids),
                     "manual": s.speaker_manual,
                     "language": s.language,
                     "text": s.text,
@@ -734,11 +790,13 @@ def create_app(
             cluster_seg_ids.setdefault(label, []).append(seg_id)
 
         spans = merge_audio(annotated, TRANSCRIPT_MERGE_GAP_MS)
+        clip_ids = available_clip_ids(paths.voice_clips)
         transcript = []
         part_map: dict[tuple[str, int | None, str], dict] = {}
         for s in spans:
             cid = clusters.get(s.segment_ids[0]) if s.speaker_id is None and s.segment_ids else None
             c_seg_ids = cluster_seg_ids.get(cid, []) if cid else []
+            seg_clip = _first_clip_id(s.segment_ids, clip_ids)
             transcript.append(
                 {
                     "start": s.start,
@@ -752,6 +810,7 @@ def create_app(
                     "cluster_id": cid,
                     "cluster_segment_ids": c_seg_ids,
                     "has_embedding": s.has_embedding,
+                    "clip_id": seg_clip,
                     "manual": s.speaker_manual,
                     "language": s.language,
                     "text": s.text,
@@ -768,11 +827,14 @@ def create_app(
                     "segment_ids": list(c_seg_ids if cid else s.segment_ids),
                     "speech_ms": 0,
                     "has_embedding": s.has_embedding,
+                    "clip_id": _first_clip_id(c_seg_ids if cid else s.segment_ids, clip_ids),
                 }
                 part_map[p_key] = entry
             elif not cid:
                 entry["segment_ids"].extend(s.segment_ids)
                 entry["has_embedding"] = entry["has_embedding"] or s.has_embedding
+                if entry["clip_id"] is None:
+                    entry["clip_id"] = seg_clip
             entry["speech_ms"] += s.speech_ms
 
         participants = sorted(part_map.values(), key=lambda p: p["speech_ms"], reverse=True)
@@ -872,6 +934,7 @@ def create_app(
             )
         finally:
             r.close()
+        clip_ids = available_clip_ids(paths.voice_clips)
         has_file = bool(shot and shot.file_path and (paths.root / shot.file_path).is_file())
         prev_shot_id: int | None = None
         next_shot_id: int | None = None
@@ -917,12 +980,23 @@ def create_app(
                     "speaker_name": s.speaker_name,
                     "segment_ids": s.segment_ids,
                     "has_embedding": s.has_embedding,
+                    "clip_id": _first_clip_id(s.segment_ids, clip_ids),
                     "manual": s.speaker_manual,
                     "text": s.text,
                 }
                 for s in audio
             ],
         }
+
+    @app.get("/clip/{segment_id}")
+    def clip_file(segment_id: int):
+        if segment_id <= 0:
+            raise HTTPException(404)
+        base = paths.voice_clips.resolve()
+        path = (paths.voice_clips / f"{segment_id}.wav").resolve()
+        if not path.is_relative_to(base) or not path.is_file():
+            raise HTTPException(404)
+        return FileResponse(path, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
     @app.get("/shot/{shot_id}")
     def shot_file(shot_id: int):
@@ -941,6 +1015,66 @@ def create_app(
             path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=3600"}
         )
 
+    @app.get("/api/search/semantic-status")
+    def api_search_semantic_status():
+        from memorylog import search_semantic
+
+        live = current_settings()
+        present = (
+            app.state.semantic_embedder is not None
+            or search_semantic.is_semantic_model_present(paths.models, live.semantic.model)
+        )
+        stats = search_semantic.semantic_stats(paths.db, live.semantic.model)
+        return {
+            "enabled": live.semantic.enabled,
+            "model": live.semantic.model,
+            "model_present": present,
+            "min_score": live.semantic.min_score,
+            **stats,
+        }
+
+    @app.post("/api/search/reindex")
+    def api_search_reindex():
+        from memorylog import search_semantic
+
+        if not paths.db.exists():
+            raise HTTPException(503, "Aún no hay datos: arranca el colector.")
+        live = current_settings()
+        conn = connect_db(paths.db, readonly=True)
+        try:
+            v = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        finally:
+            conn.close()
+        if v < 8:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": (
+                        "La base de datos aún no tiene esquema v8 para búsqueda semántica; "
+                        "reinicia el colector."
+                    ),
+                },
+                status_code=409,
+            )
+        embedder = _semantic_embedder()
+        if embedder is None:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": (
+                        f"Falta descargar el modelo '{live.semantic.model}': "
+                        f"ejecuta `memorylog search download-model --model {live.semantic.model}`."
+                    ),
+                },
+                status_code=409,
+            )
+        counts = search_semantic.index_semantic_db(paths.db, embedder)
+        return {
+            "ok": True,
+            **counts,
+            "stats": search_semantic.semantic_stats(paths.db, live.semantic.model),
+        }
+
     @app.get("/api/search")
     def api_search(
         q: str,
@@ -948,21 +1082,26 @@ def create_app(
         start: str | None = None,
         end: str | None = None,
         app: str | None = None,
+        speaker: str | None = None,
         sort: str = "recent",
         after: str | None = None,
         offset: int = 0,
         limit: int = 100,
         paged: int = 0,
         grouped: int = 1,
+        mode: str = "keyword",
     ):
         if kind not in KINDS:
             raise HTTPException(400, "Tipo no válido")
         if sort not in ("recent", "relevance"):
             raise HTTPException(400, "Orden no válido")
+        if mode not in ("keyword", "semantic", "hybrid"):
+            raise HTTPException(400, "Modo de búsqueda no válido")
         if offset < 0:
             raise HTTPException(400, "Desplazamiento no válido")
         page_limit = max(1, min(limit, 200))
         app_filter = app.strip().lower() if app and app.strip() else None
+        speaker_filter = speaker.strip() if speaker and speaker.strip() else None
         try:
             start_ts = parse_time(start) if start else None
             end_ts = parse_time(end, is_end=True) if end else None
@@ -973,8 +1112,121 @@ def create_app(
             raise HTTPException(400, "Fecha no válida") from None
         # When paginating by timestamp cursor (recent), fetch hits strictly older than after_ts.
         eff_end = end_ts
-        if sort == "recent" and after_ts is not None:
+        if sort == "recent" and after_ts is not None and mode == "keyword":
             eff_end = min(eff_end, after_ts) if eff_end is not None else after_ts
+
+        if mode in ("semantic", "hybrid"):
+            if not paths.db.exists():
+                raise HTTPException(503, "Aún no hay datos: arranca el colector.")
+            from memorylog import search_semantic
+
+            live = current_settings()
+            embedder = _semantic_embedder()
+            if mode == "semantic":
+                if embedder is None:
+                    return JSONResponse(
+                        {
+                            "ok": False,
+                            "detail": (
+                                f"Falta el modelo semántico '{live.semantic.model}'. "
+                                "Descárgalo con "
+                                f"`memorylog search download-model --model {live.semantic.model}`."
+                            ),
+                        },
+                        status_code=409,
+                    )
+                sem_hits = search_semantic.semantic_search(
+                    paths.db,
+                    q,
+                    embedder,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    kinds=KINDS[kind],
+                    app=app_filter,
+                    speaker=speaker_filter,
+                    limit=offset + page_limit + 1,
+                    min_score=live.semantic.min_score,
+                )
+                scores = {_hit_sem_key(h): sc for h, sc in sem_hits}
+                hits = [h for h, _ in sem_hits]
+                if offset:
+                    hits = hits[offset:]
+                has_more = len(hits) > page_limit
+                page_hits = hits[:page_limit]
+                grouped_out = _group_search_hits(
+                    page_hits, sort="relevance", grouped=False, scores=scores
+                )
+                if not paged:
+                    return grouped_out
+                return {
+                    "hits": grouped_out,
+                    "raw_count": len(page_hits),
+                    "has_more": has_more,
+                    "next_after": None,
+                    "next_offset": offset + len(page_hits) if has_more else offset,
+                }
+
+            # hybrid mode
+            sem_hits = (
+                search_semantic.semantic_search(
+                    paths.db,
+                    q,
+                    embedder,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    kinds=KINDS[kind],
+                    app=app_filter,
+                    speaker=speaker_filter,
+                    limit=offset + page_limit + 1,
+                    min_score=live.semantic.min_score,
+                )
+                if embedder is not None
+                else []
+            )
+            scores = {_hit_sem_key(h): sc for h, sc in sem_hits}
+            r = reader()
+            try:
+                sig = inspect.signature(r.search).parameters
+                kwargs_h: dict = {"kinds": KINDS[kind]}
+                if (
+                    app_filter
+                    and "app" in sig
+                    and ("." in app_filter or app_filter in ("mic", "micrófono", "microfono"))
+                ):
+                    kwargs_h["app"] = app_filter
+                if speaker_filter and "speaker" in sig:
+                    kwargs_h["speaker"] = speaker_filter
+                if "sort" in sig:
+                    kwargs_h["sort"] = "relevance"
+                fts_hits = r.search(
+                    _fts_query(q), start_ts, end_ts, limit=offset + page_limit + 1, **kwargs_h
+                )
+            except sqlite3.OperationalError:
+                fts_hits = []
+            finally:
+                r.close()
+            if app_filter and "app" not in kwargs_h:
+                fts_hits = [h for h in fts_hits if app_filter in (_hit_who(h) or "").lower()]
+            if speaker_filter and "speaker" not in sig:
+                spk_low = speaker_filter.lower()
+                fts_hits = [h for h in fts_hits if (_hit_who(h) or "").lower() == spk_low]
+            merged = search_semantic.hybrid_merge(fts_hits, sem_hits, limit=offset + page_limit + 1)
+            if offset:
+                merged = merged[offset:]
+            has_more = len(merged) > page_limit
+            page_hits = merged[:page_limit]
+            grouped_out = _group_search_hits(
+                page_hits, sort="relevance", grouped=bool(grouped), scores=scores
+            )
+            if not paged:
+                return grouped_out
+            return {
+                "hits": grouped_out,
+                "raw_count": len(page_hits),
+                "has_more": has_more,
+                "next_after": None,
+                "next_offset": offset + len(page_hits) if has_more else offset,
+            }
 
         r = reader()
         try:
@@ -992,6 +1244,8 @@ def create_app(
             kwargs: dict = {"kinds": KINDS[kind]}
             if exact_sql_app:
                 kwargs["app"] = app_filter
+            if speaker_filter and "speaker" in sig:
+                kwargs["speaker"] = speaker_filter
             if "sort" in sig:
                 kwargs["sort"] = sort
             hits = r.search(_fts_query(q), start_ts, eff_end, limit=fetch_limit, **kwargs)
@@ -1002,6 +1256,9 @@ def create_app(
 
         if app_filter and not exact_sql_app:
             hits = [h for h in hits if app_filter in (_hit_who(h) or "").lower()]
+        if speaker_filter and "speaker" not in sig:
+            spk_low = speaker_filter.lower()
+            hits = [h for h in hits if (_hit_who(h) or "").lower() == spk_low]
         if sort == "recent" and after_ts is not None:
             hits = [h for h in hits if h.ts < after_ts]
 
@@ -1119,6 +1376,7 @@ def create_app(
         speakers_out: list[dict] = []
         stats = {"speakers": 0, "with_embedding": 0, "identified": 0}
         recent_out: list[dict] = []
+        similar_pairs: list[dict] = []
         if paths.db.exists():
             r = Reader(paths.db)
             try:
@@ -1138,6 +1396,7 @@ def create_app(
                 if hasattr(r, "speaker_stats"):
                     stats = r.speaker_stats()
                 if hasattr(r, "recent_unidentified_audio"):
+                    clip_ids = available_clip_ids(paths.voice_clips)
                     for seg in r.recent_unidentified_audio(50):
                         dt = to_local(seg.start_ts)
                         recent_out.append(
@@ -1149,11 +1408,19 @@ def create_app(
                                 "time": f"{dt:%H:%M:%S}",
                                 "process": seg.source_process or "audio del sistema",
                                 "language": seg.language,
+                                "clip_id": seg.id if seg.id in clip_ids else None,
                                 "text": seg.transcript,
                             }
                         )
             finally:
                 r.close()
+            if len(speakers_out) >= 2:
+                warn_thr = max(0.35, spk_cfg.threshold - 0.05)
+                similar_pairs = spk_db.speaker_similarity_pairs(
+                    paths.db,
+                    min_similarity=warn_thr,
+                    warn_threshold=warn_thr,
+                )
         return {
             "enabled": spk_cfg.enabled,
             "model": spk_cfg.model,
@@ -1162,6 +1429,7 @@ def create_app(
             "speakers": speakers_out,
             "stats": stats,
             "recent_unidentified": recent_out,
+            "similar_pairs": similar_pairs,
         }
 
     @app.post("/api/speakers")

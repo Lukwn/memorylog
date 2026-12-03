@@ -290,6 +290,7 @@ button.link { background: none; border: 0; color: var(--accent); margin-left: au
 .search-presets { margin: 0 0 10px; }
 .search-presets .tabs { margin-left: 0; }
 .search-form #app { width: 170px; }
+.semantic-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; font-size: 12.5px; }
 .load-more-wrap { margin-top: 12px; text-align: center; }
 
 /* Settings descriptions & advanced details */
@@ -316,6 +317,12 @@ button.link { background: none; border: 0; color: var(--accent); margin-left: au
 }
 .speaker-badge-btn:hover { text-decoration: underline; }
 .tag-btn { padding: 2px 8px; font-size: 11.5px; border-radius: 999px; margin-left: 6px; }
+.clip-btn {
+  padding: 1px 7px; font-size: 11px; border-radius: 999px; line-height: 1.4;
+  vertical-align: middle; margin-left: 4px;
+}
+.clip-btn.playing { border-color: var(--accent); color: var(--accent); }
+.participant-item { display: inline-flex; align-items: center; gap: 3px; }
 .audio-item .when { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 
 .speaker-modal-backdrop {
@@ -333,6 +340,9 @@ button.link { background: none; border: 0; color: var(--accent); margin-left: au
 .danger-text { color: var(--danger); }
 
 .speakers-banner { margin-bottom: 14px; }
+.speakers-warnings { margin-bottom: 14px; border-color: var(--paused); }
+.similar-pairs-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.similar-pair-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .speaker-banner-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .badge.ok { background: var(--accent-soft); color: var(--accent); padding: 2px 8px; border-radius: 999px; font-size: 12px; }
 .badge.warn { background: var(--paused); color: var(--text); padding: 2px 8px; border-radius: 999px; font-size: 12px; }

@@ -486,6 +486,16 @@ class Collector:
                     log.info("ocr retention: %d texts pruned", pruned)
                 except Exception as exc:
                     log.warning("ocr retention failed: %s", describe_error(exc))
+            try:
+                clips_removed = retention.purge_voice_clips(
+                    self.settings.paths.voice_clips,
+                    self.settings.speakers.clip_cache_hours,
+                    now,
+                )
+                if clips_removed:
+                    log.info("retention: %d voice clips removed", clips_removed)
+            except Exception as exc:
+                log.warning("voice clip retention failed: %s", describe_error(exc))
             optimize = getattr(self.store, "optimize", None)
             if callable(optimize):
                 try:

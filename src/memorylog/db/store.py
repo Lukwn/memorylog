@@ -9,7 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from memorylog.db.schema import connect, migrate
-from memorylog.db.speakers import load_profiles_conn, recompute_centroid
+from memorylog.db.speakers import (
+    apply_short_segment_continuity,
+    load_profiles_conn,
+    recompute_centroid,
+)
 from memorylog.logging_setup import describe_error
 from memorylog.models import Activity
 from memorylog.timeutil import now_ms, to_local
@@ -242,6 +246,26 @@ class Store:
         with self._lock:
             return load_profiles_conn(self._conn)
 
+    def apply_speaker_continuity(
+        self, start_ts: int, end_ts: int, *, max_gap_ms: int = 1500
+    ) -> int:
+        with self._lock, self._conn:
+            return apply_short_segment_continuity(
+                self._conn, start_ts, end_ts, max_gap_ms=max_gap_ms
+            )
+
+    def chunk_segment_spans(self, chunk_key: str) -> list[tuple[int, int, int, bool]]:
+        """Return (id, start_ts, end_ts, has_embedding) rows for `chunk_key`."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, start_ts, end_ts, embedding IS NOT NULL AS has_emb"
+                " FROM audio_segments WHERE chunk_key = ? ORDER BY start_ts, id",
+                (chunk_key,),
+            ).fetchall()
+        return [
+            (int(r["id"]), int(r["start_ts"]), int(r["end_ts"]), bool(r["has_emb"])) for r in rows
+        ]
+
     def audio_near(self, source: str, start_ts: int, end_ts: int) -> list[tuple[int, str]]:
         """(id, transcript) of `source` segments overlapping [start_ts, end_ts]."""
         with self._lock:
@@ -264,6 +288,9 @@ class Store:
                 self._conn.execute(
                     "DELETE FROM search_fts WHERE kind = 'audio' AND ref_id = ?", (segment_id,)
                 )
+            self._conn.execute(
+                "DELETE FROM semantic_embeddings WHERE kind = 'audio' AND ref_id = ?", (segment_id,)
+            )
 
     def optimize(self) -> None:
         """Daily SQLite maintenance: planner stats, passive WAL checkpoint, FTS5 merge."""
@@ -493,6 +520,10 @@ class Store:
                         wav = data_root / "audio" / day_str / f"{chunk_key}.wav"
                         if wav.is_file():
                             files_to_remove.append(wav)
+                for aid in audio_ids:
+                    clip = data_root / "voice_clips" / f"{aid}.wav"
+                    if clip.is_file():
+                        files_to_remove.append(clip)
 
             if dry_run:
                 return PurgeSummary(
@@ -543,6 +574,11 @@ class Store:
                         now = now_ms()
                         for sp_id in affected_speakers:
                             recompute_centroid(self._conn, sp_id, now)
+                    self._conn.execute(
+                        "DELETE FROM semantic_embeddings"
+                        f" WHERE kind = 'audio' AND ref_id IN ({ph})",
+                        batch,
+                    )
                     self._conn.execute(f"DELETE FROM audio_segments WHERE id IN ({ph})", batch)
                 for batch in _chunks(session_ids):
                     ph = ",".join("?" * len(batch))
@@ -554,6 +590,11 @@ class Store:
                     self._conn.execute(f"DELETE FROM window_sessions WHERE id IN ({ph})", batch)
                 for batch in _chunks(meeting_ids):
                     ph = ",".join("?" * len(batch))
+                    self._conn.execute(
+                        f"DELETE FROM semantic_embeddings"
+                        f" WHERE kind = 'meeting' AND ref_id IN ({ph})",
+                        batch,
+                    )
                     self._conn.execute(f"DELETE FROM meetings WHERE id IN ({ph})", batch)
 
             removed_files = 0

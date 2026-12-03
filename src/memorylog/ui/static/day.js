@@ -654,6 +654,7 @@ function renderTranscript(box, vs, ve) {
       el("td", { class: "time" },
         el("div", { text: hhmmss(s.start) }),
         el("div", { text: `${formatAudioWho(s)}${s.language ? ` (${s.language})` : ""}` }),
+        makeClipButton(s.clip_id),
         tagBtn,
       ),
       el("td", {}, el("p", { text: s.text })));
@@ -840,7 +841,7 @@ async function showDetail(ts, shotId = null) {
     audio.append(el("div", { class: "audio-item" },
       el("div", { class: "when" },
         el("span", { text: `${hhmmss(a.start)}–${hhmmss(a.end)} · ${formatAudioWho(a)}` }),
-        tagBtn,
+        el("span", {}, makeClipButton(a.clip_id), tagBtn),
       ),
       el("div", { text: a.text })));
   }

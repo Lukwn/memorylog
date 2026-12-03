@@ -164,6 +164,8 @@ class AudioPipeline:
         store_process: bool = True,
         flush_on_release: Callable[[], bool] | None = None,
         echo_buffer: SystemAudioBuffer | None = None,
+        source_opener: Callable[[Callable[[str], AudioSource]], AudioSource] | None = None,
+        target_id: Callable[[], object] | None = None,
     ) -> None:
         self.kind = kind
         self._cfg = cfg
@@ -177,10 +179,13 @@ class AudioPipeline:
         self._store_process = store_process
         self._flush_on_release = flush_on_release
         self._echo_buffer = echo_buffer
+        self._source_opener = source_opener
+        self._target_id = target_id
         self._source: AudioSource | None = None
         self._sampler: PeakSampler | None = None
         self._resampler: Resampler | None = None
         self._device: str | None = None
+        self._target: object = None
         self._last_device_check = 0
         self._last_attribution = 0
         self.chunker = self._new_chunker()
@@ -214,16 +219,25 @@ class AudioPipeline:
 
     def open(self, source_factory: Callable[[str], AudioSource] | None = None) -> None:
         factory = source_factory or self._source_factory
-        if factory is None:
-            raise RuntimeError("no audio source factory")
-        self._source = factory(self.kind)
+        if self._source_opener is not None:
+            fallback = factory or (lambda _k: self._raise_no_factory())
+            self._source = self._source_opener(fallback)
+        else:
+            if factory is None:
+                raise RuntimeError("no audio source factory")
+            self._source = factory(self.kind)
         self._resampler = Resampler(self._source.rate)
         self.chunker = self._new_chunker()
         if self._sampler_factory is not None and self._sampler is None:
             self._sampler = self._sampler_factory()
         self._device = self._device_id(self.kind) if self._device_id else None
+        self._target = self._target_id() if self._target_id is not None else None
         self._last_device_check = self._clock()
         log.info("audio source %s opened at %d Hz", self.kind, self._source.rate)
+
+    @staticmethod
+    def _raise_no_factory() -> AudioSource:
+        raise RuntimeError("no audio source factory")
 
     def allowed(self) -> bool:
         return self._allowed()
@@ -292,9 +306,13 @@ class AudioPipeline:
             if chunk is not None:
                 self._emit(chunk)
         self._sample_attribution(now)
-        if self._device_id and now - self._last_device_check >= _DEVICE_CHECK_MS:
+        if (
+            self._device_id or self._target_id
+        ) and now - self._last_device_check >= _DEVICE_CHECK_MS:
             self._last_device_check = now
-            if self._device_id(self.kind) != self._device:
+            if self._device_id and self._device_id(self.kind) != self._device:
+                raise DeviceChanged
+            if self._target_id is not None and self._target_id() != self._target:
                 raise DeviceChanged
 
     def _sample_attribution(self, now: int) -> None:

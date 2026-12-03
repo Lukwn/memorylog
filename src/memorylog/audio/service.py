@@ -17,6 +17,7 @@ from memorylog.audio.capture import AudioPipeline, default_device_id, run_captur
 from memorylog.audio.echo import SystemAudioBuffer
 from memorylog.audio.ingest import ingest_results
 from memorylog.audio.power import PowerStatus, get_power_status
+from memorylog.audio.process_loopback import SystemLoopbackController
 from memorylog.audio.spool import Spool
 from memorylog.collector.exclusions import ExclusionMatcher
 from memorylog.config import Settings
@@ -145,6 +146,13 @@ class AudioService:
                 self.settings.exclusions.processes
             )
             attribution = Attribution(matcher) if need_attribution else None
+            loopback_mode = getattr(self.cfg, "loopback_mode", "all")
+            loopback_procs = list(getattr(self.cfg, "loopback_processes", []) or [])
+            ctrl = (
+                SystemLoopbackController(loopback_mode, loopback_procs)
+                if loopback_mode != "all" and loopback_procs
+                else None
+            )
             self.pipelines.append(
                 AudioPipeline(
                     "system",
@@ -158,6 +166,8 @@ class AudioService:
                     store_process=self.cfg.attribute_process,
                     flush_on_release=lambda: False,
                     echo_buffer=self._echo_buffer,
+                    source_opener=ctrl.open_source if ctrl is not None else None,
+                    target_id=ctrl.target_key if ctrl is not None else None,
                 )
             )
         if self.cfg.capture_mic:
@@ -193,14 +203,19 @@ class AudioService:
             t.join(timeout=5)
         if self.store is not None:
             try:
+                spk = self.settings.speakers
                 ingest_results(
                     self.store,
                     self.spool,
                     self._archive_dir(),
                     self._echo_ms,
                     self.cfg.min_confidence,
-                    speakers_enabled=self.settings.speakers.enabled,
-                    speaker_threshold=self.settings.speakers.threshold,
+                    speakers_enabled=spk.enabled,
+                    speaker_threshold=spk.threshold,
+                    clips_dir=self.settings.paths.voice_clips,
+                    clip_cache_hours=spk.clip_cache_hours,
+                    clip_cache_max_mb=spk.clip_cache_max_mb,
+                    clip_max_s=spk.clip_max_s,
                 )
             except Exception as exc:
                 log.warning("final audio ingest failed: %s", describe_error(exc))
@@ -267,12 +282,19 @@ class AudioService:
     def _supervise_once(self) -> None:
         results_before = len(self.spool.result_keys())
         if self.store is not None:
+            spk = self.settings.speakers
             ingest_results(
                 self.store,
                 self.spool,
                 self._archive_dir(),
                 self._echo_ms,
                 self.cfg.min_confidence,
+                speakers_enabled=spk.enabled,
+                speaker_threshold=spk.threshold,
+                clips_dir=self.settings.paths.voice_clips,
+                clip_cache_hours=spk.clip_cache_hours,
+                clip_cache_max_mb=spk.clip_cache_max_mb,
+                clip_max_s=spk.clip_max_s,
             )
         max_spool_mb = int(getattr(self.cfg, "max_spool_mb", 500))
         if max_spool_mb > 0:

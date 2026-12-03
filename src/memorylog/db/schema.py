@@ -130,6 +130,19 @@ MIGRATIONS: dict[int, str] = {
     CREATE INDEX IF NOT EXISTS ix_as_speaker
         ON audio_segments (speaker_id) WHERE speaker_id IS NOT NULL;
     """,
+    8: """
+    -- Local semantic search: dense vector embeddings for audio segments and meetings.
+    CREATE TABLE IF NOT EXISTS semantic_embeddings (
+        kind TEXT NOT NULL CHECK (kind IN ('audio', 'meeting')),
+        ref_id INTEGER NOT NULL,
+        ts INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        embedding BLOB NOT NULL,
+        PRIMARY KEY (kind, ref_id)
+    );
+    CREATE INDEX IF NOT EXISTS ix_sem_ts ON semantic_embeddings (ts);
+    CREATE INDEX IF NOT EXISTS ix_sem_kind_ts ON semantic_embeddings (kind, ts);
+    """,
 }
 
 OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
@@ -211,6 +224,25 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version=7")
 
 
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS semantic_embeddings (
+                kind TEXT NOT NULL CHECK (kind IN ('audio', 'meeting')),
+                ref_id INTEGER NOT NULL,
+                ts INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                embedding BLOB NOT NULL,
+                PRIMARY KEY (kind, ref_id)
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_sem_ts ON semantic_embeddings (ts)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_sem_kind_ts ON semantic_embeddings (kind, ts)")
+        conn.execute("PRAGMA user_version=8")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
     for version in sorted(v for v in MIGRATIONS if v > current):
@@ -218,6 +250,8 @@ def migrate(conn: sqlite3.Connection) -> int:
             _migrate_v6(conn)
         elif version == 7:
             _migrate_v7(conn)
+        elif version == 8:
+            _migrate_v8(conn)
         else:
             conn.executescript(
                 "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"

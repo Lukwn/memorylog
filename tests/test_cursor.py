@@ -11,6 +11,7 @@ from memorylog.db.schema import (
     SCHEMA_VERSION,
     _migrate_v6,
     _migrate_v7,
+    _migrate_v8,
     connect,
     migrate,
 )
@@ -184,7 +185,7 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
         (old_id, T0),
     )
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 7
+    assert migrate(conn) == SCHEMA_VERSION == 8
     indexes = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
     }
@@ -223,11 +224,16 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
 
 
 def test_reader_tolerates_unmigrated_v3_and_v4_databases(tmp_path):
-    for target_v in (1, 3, 4, 5):
+    for target_v in (1, 3, 4, 5, 6, 7):
         db = tmp_path / f"v{target_v}.db"
         conn = connect(db)
         for v in range(1, target_v + 1):
-            conn.executescript(f"BEGIN;\n{MIGRATIONS[v]}\nPRAGMA user_version={v};\nCOMMIT;")
+            if v == 6:
+                _migrate_v6(conn)
+            elif v == 7:
+                _migrate_v7(conn)
+            else:
+                conn.executescript(f"BEGIN;\n{MIGRATIONS[v]}\nPRAGMA user_version={v};\nCOMMIT;")
         conn.close()
         r = Reader(db)
         assert r.schema_version == target_v
@@ -235,9 +241,12 @@ def test_reader_tolerates_unmigrated_v3_and_v4_databases(tmp_path):
         assert r.meeting(1) is None
         assert r.meeting_by_id(1) is None
         assert r.meetings_recent() == []
-        assert r.db_stats()["schema_version"] == target_v
+        stats = r.db_stats()
+        assert stats["schema_version"] == target_v
+        assert stats["semantic_embeddings"] == 0
         r.close()
-        assert update_meeting_meta(db, 1, "Título", "Notas") is False
+        if target_v < 6:
+            assert update_meeting_meta(db, 1, "Título", "Notas") is False
         t = Tools(db_path=db, cfg=TimelineConfig())
         assert "Sin reuniones" in t.get_meetings("2026-09-30")
         assert f"esquema v{target_v}" in t.get_status()
@@ -251,7 +260,7 @@ def test_schema_v5_to_v6_idempotent_and_meeting_meta(tmp_path):
     # Pre-add one column to ensure _migrate_v6 is truly idempotent via PRAGMA table_info.
     conn.execute("ALTER TABLE meetings ADD COLUMN service TEXT")
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 7
+    assert migrate(conn) == SCHEMA_VERSION == 8
     _migrate_v6(conn)  # calling again is a safe no-op
     cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
     assert {"service", "title", "notes"} <= cols
@@ -297,12 +306,13 @@ def test_schema_v6_to_v7_idempotent(tmp_path):
     # Pre-add one column to verify _migrate_v7 is idempotent via PRAGMA table_info.
     conn.execute("ALTER TABLE audio_segments ADD COLUMN speaker_confidence REAL")
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 7
+    assert migrate(conn) == SCHEMA_VERSION == 8
     _migrate_v7(conn)  # calling again is a safe no-op
+    _migrate_v8(conn)  # calling again is a safe no-op
     cols = {r[1] for r in conn.execute("PRAGMA table_info(audio_segments)").fetchall()}
     assert {"speaker_id", "speaker_confidence", "speaker_manual", "embedding"} <= cols
     tables = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
     }
-    assert {"speakers", "speaker_samples"} <= tables
+    assert {"speakers", "speaker_samples", "semantic_embeddings"} <= tables
     conn.close()

@@ -31,6 +31,7 @@ SECTIONS: dict[str, str] = {
     "retention": "Retención",
     "audio": "Audio",
     "speakers": "Identificación de voces",
+    "semantic": "Búsqueda semántica",
     "ocr": "Texto de pantalla (OCR)",
     "export": "Exportación a Markdown",
     "timeline": "Línea de tiempo (MCP)",
@@ -93,6 +94,8 @@ LABELS: dict[str, str] = {
     "audio.max_spool_mb": "Límite máximo de la cola de audio (MB)",
     "audio.worker_stall_s": "Tiempo máximo sin avance del transcriptor (s)",
     "audio.attribute_process": "Detectar la aplicación que suena",
+    "audio.loopback_mode": "Filtro de audio por proceso (Windows 11)",
+    "audio.loopback_processes": "Procesos para incluir o excluir del audio (uno por línea)",
     "audio.excerpt_chars": "Longitud de los extractos en get_pending",
     "speakers.enabled": "Identificar voces",
     "speakers.model": "Modelo de vectores de voz",
@@ -101,6 +104,12 @@ LABELS: dict[str, str] = {
     "speakers.cluster_unknown": "Agrupar voces desconocidas en llamadas",
     "speakers.cluster_threshold": "Similitud para agrupar voces desconocidas (0.2-0.99)",
     "speakers.self_name": "Tu nombre en llamadas (micrófono)",
+    "speakers.clip_cache_hours": "Horas de caché de clips para escuchar voces (0 = off)",
+    "speakers.clip_cache_max_mb": "Límite en disco para clips de voz (MB)",
+    "speakers.clip_max_s": "Duración máxima de cada clip de voz (s)",
+    "semantic.enabled": "Búsqueda semántica activada",
+    "semantic.model": "Modelo de vectores de texto",
+    "semantic.min_score": "Similitud mínima semántica (0.05-0.95)",
     "ocr.enabled": "OCR activado",
     "ocr.language": "Idioma del OCR",
     "ocr.similarity": "Parecido para considerar repetido (0-1)",
@@ -191,6 +200,12 @@ DESCRIPTIONS: dict[str, str] = {
     ),
     "audio.worker_stall_s": "Reinicia el worker si un trozo tarda más que este límite sin avanzar.",
     "audio.attribute_process": "Identifica qué aplicación emitía el sonido mediante WASAPI/pycaw.",
+    "audio.loopback_mode": (
+        "En Windows 11 permite excluir un juego (exclude) o grabar solo una app (include)."
+    ),
+    "audio.loopback_processes": (
+        "Ejecutables para loopback_mode = exclude/include (ej. League of Legends.exe, Discord.exe)."
+    ),
     "audio.excerpt_chars": "Longitud máxima de cada extracto de audio en resúmenes MCP.",
     "speakers.enabled": (
         "Extrae vectores de voz locales de todo el audio del sistema para identificar personas."
@@ -205,6 +220,14 @@ DESCRIPTIONS: dict[str, str] = {
         "Similitud coseno mínima para juntar segmentos en un mismo Voz N."
     ),
     "speakers.self_name": "Etiqueta usada para tu micrófono en transcripciones de llamadas.",
+    "speakers.clip_cache_hours": (
+        "Guarda temporalmente fragmentos WAV breves para poder reproducir una voz al etiquetarla."
+    ),
+    "speakers.clip_cache_max_mb": "Espacio máximo para los clips temporales de vista previa.",
+    "speakers.clip_max_s": "Segundos máximos por fragmento al generar una vista previa.",
+    "semantic.enabled": "Permite buscar por significado o sinónimos además de palabras exactas.",
+    "semantic.model": "Modelo ONNX descargado con `memorylog search download-model`.",
+    "semantic.min_score": "Similitud coseno mínima para mostrar un resultado semántico.",
     "ocr.enabled": "Extrae texto de las capturas usando el OCR local integrado en Windows.",
     "ocr.language": "«auto» usa el idioma del perfil o elige un paquete de Windows instalado.",
     "ocr.similarity": "Similitud (0-1) a partir de la cual se omite guardar texto repetido.",
@@ -261,9 +284,14 @@ ADVANCED_FIELDS: set[str] = {
     "audio.max_spool_mb",
     "audio.worker_stall_s",
     "audio.attribute_process",
+    "audio.loopback_mode",
+    "audio.loopback_processes",
     "audio.excerpt_chars",
     "speakers.min_segment_s",
     "speakers.cluster_threshold",
+    "speakers.clip_cache_max_mb",
+    "speakers.clip_max_s",
+    "semantic.min_score",
     "ocr.similarity",
     "ocr.max_chars",
     "export.interval_min",
@@ -291,6 +319,11 @@ CHOICE_LABELS: dict[str, dict[str, str]] = {
         "auto": "Automática / Windows (auto)",
         "efficiency": "Núcleos eficientes E-cores (efficiency)",
         "performance": "Núcleos de rendimiento P-cores (performance)",
+    },
+    "audio.loopback_mode": {
+        "all": "Todo el sistema (all)",
+        "exclude": "Excluir estos procesos (exclude)",
+        "include": "Solo estos procesos (include)",
     },
 }
 
@@ -365,11 +398,35 @@ def _discover_speaker_models(
     return ordered, labels
 
 
+def _discover_semantic_models(
+    models_root: Path, current_model: str
+) -> tuple[list[str], dict[str, str]]:
+    """Return available ONNX semantic text models, tagging locally downloaded ones."""
+    from memorylog import search_semantic
+
+    ordered: list[str] = []
+    labels: dict[str, str] = {}
+    for name in (*search_semantic.SEMANTIC_MODELS, current_model):
+        if not name or name in ordered:
+            continue
+        ordered.append(name)
+        present = False
+        try:
+            present = search_semantic.is_semantic_model_present(models_root, name)
+        except Exception:
+            pass
+        labels[name] = f"{name} (descargado)" if present else name
+    return ordered, labels
+
+
 def local_choices(settings: Settings) -> dict[str, tuple[list[str], dict[str, str]]]:
     """Build dynamic dropdown choices from local models and installed Windows OCR packs."""
     models, model_labels = _discover_whisper_models(settings.paths.models, settings.audio.model)
     spk_models, spk_labels = _discover_speaker_models(
         settings.paths.models, settings.speakers.model
+    )
+    sem_models, sem_labels = _discover_semantic_models(
+        settings.paths.models, settings.semantic.model
     )
     ocr_langs, ocr_labels = _discover_ocr_languages(settings.ocr.language)
     compute = list(_COMPUTE_TYPES)
@@ -379,6 +436,7 @@ def local_choices(settings: Settings) -> dict[str, tuple[list[str], dict[str, st
         "audio.model": (models, model_labels),
         "audio.compute_type": (compute, {c: c for c in compute}),
         "speakers.model": (spk_models, spk_labels),
+        "semantic.model": (sem_models, sem_labels),
         "ocr.language": (ocr_langs, ocr_labels),
     }
 

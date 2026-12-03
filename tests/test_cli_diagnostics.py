@@ -46,9 +46,10 @@ def test_cli_purge_db_stats_vacuum_and_doctor(tmp_path, capsys):
     assert main(["--config", str(cfg_path), "db", "stats"]) == 0
     stats_out = capsys.readouterr().out
     assert (
-        "esquema v7" in stats_out
+        "esquema v8" in stats_out
         and "window_sessions: 1" in stats_out
         and "speakers: 0" in stats_out
+        and "semantic_embeddings: 0" in stats_out
     )
 
     # db vacuum
@@ -59,7 +60,7 @@ def test_cli_purge_db_stats_vacuum_and_doctor(tmp_path, capsys):
     assert main(["--config", str(cfg_path), "doctor"]) == 0
     doc_out = capsys.readouterr().out
     assert "[OK] Configuración" in doc_out
-    assert "[OK] Base de datos: v7" in doc_out
+    assert "[OK] Base de datos: v8" in doc_out
     assert "proyecto" not in doc_out
 
 

@@ -521,7 +521,7 @@ def test_ui_speakers_endpoints_and_day_meeting_labeling(tmp_path):
 
     # Verify DB schema version stayed intact
     conn = sqlite3.connect(settings.paths.db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
     conn.close()
 
 

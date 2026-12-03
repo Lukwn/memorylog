@@ -811,6 +811,7 @@ def test_disk_usage_breakdown(tmp_path):
         "screenshots_bytes": 400,
         "audio_spool_bytes": 300,
         "audio_archive_bytes": 200,
+        "voice_clips_bytes": 0,
         "models_bytes": 500,
         "total_bytes": 2650,
     }

@@ -61,6 +61,14 @@ class DataPaths:
     def speaker_models(self) -> Path:
         return self.models / "speakers"
 
+    @property
+    def semantic_models(self) -> Path:
+        return self.models / "semantic"
+
+    @property
+    def voice_clips(self) -> Path:
+        return self.root / "voice_clips"
+
     def ensure(self) -> None:
         for p in (self.root, self.screenshots, self.logs, self.audio_spool):
             p.mkdir(parents=True, exist_ok=True)

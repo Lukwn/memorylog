@@ -482,3 +482,86 @@ def reidentify_segments(
             )
     finally:
         conn.close()
+
+
+def apply_short_segment_continuity(
+    conn: sqlite3.Connection,
+    start_ts: int,
+    end_ts: int,
+    *,
+    max_gap_ms: int = 1500,
+) -> int:
+    """Assign unidentified short system segments (no embedding) sandwiched by the same speaker.
+
+    If segment `cur` has `speaker_id IS NULL`, `embedding IS NULL`, `speaker_manual = 0`, and both
+    its immediate predecessor and successor (within `max_gap_ms`) belong to the same `speaker_id`,
+    inherit that `speaker_id` with `speaker_confidence = 0.0`.
+    """
+    if conn.execute("PRAGMA user_version").fetchone()[0] < 7:
+        return 0
+    rows = conn.execute(
+        "SELECT id, start_ts, end_ts, speaker_id, speaker_manual, embedding IS NOT NULL AS has_emb"
+        " FROM audio_segments"
+        " WHERE source = 'system' AND end_ts >= ? AND start_ts <= ?"
+        " ORDER BY start_ts ASC, id ASC",
+        (start_ts - max_gap_ms, end_ts + max_gap_ms),
+    ).fetchall()
+    if len(rows) < 3:
+        return 0
+    updated = 0
+    for idx in range(1, len(rows) - 1):
+        prev_r, cur_r, next_r = rows[idx - 1], rows[idx], rows[idx + 1]
+        if cur_r["speaker_id"] is not None or cur_r["speaker_manual"] or cur_r["has_emb"]:
+            continue
+        p_spk = prev_r["speaker_id"]
+        n_spk = next_r["speaker_id"]
+        if p_spk is None or p_spk != n_spk:
+            continue
+        if (
+            cur_r["start_ts"] - prev_r["end_ts"] <= max_gap_ms
+            and next_r["start_ts"] - cur_r["end_ts"] <= max_gap_ms
+        ):
+            conn.execute(
+                "UPDATE audio_segments SET speaker_id = ?, speaker_confidence = 0.0 WHERE id = ?",
+                (int(p_spk), int(cur_r["id"])),
+            )
+            updated += 1
+    return updated
+
+
+def speaker_similarity_pairs(
+    db_path: Path,
+    *,
+    min_similarity: float = 0.0,
+    warn_threshold: float = 0.50,
+) -> list[dict]:
+    """Compute pairwise cosine similarities between enrolled speaker centroids."""
+    conn = connect(db_path, readonly=True)
+    try:
+        if not _has_v7(conn):
+            return []
+        profiles = load_profiles_conn(conn)
+    finally:
+        conn.close()
+    if len(profiles) < 2:
+        return []
+    pairs: list[dict] = []
+    for i in range(len(profiles)):
+        a = profiles[i]
+        for j in range(i + 1, len(profiles)):
+            b = profiles[j]
+            sim = float(np.dot(a.centroid, b.centroid))
+            if sim < min_similarity:
+                continue
+            pairs.append(
+                {
+                    "id_a": a.id,
+                    "name_a": a.name,
+                    "id_b": b.id,
+                    "name_b": b.name,
+                    "similarity": round(sim, 4),
+                    "warning": sim >= warn_threshold,
+                }
+            )
+    pairs.sort(key=lambda item: item["similarity"], reverse=True)
+    return pairs

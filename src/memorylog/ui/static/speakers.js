@@ -1,6 +1,7 @@
 "use strict";
 
 const bannerEl = document.getElementById("spk-banner");
+const warningsEl = document.getElementById("spk-warnings");
 const listEl = document.getElementById("spk-list");
 const statsEl = document.getElementById("spk-stats");
 const recentEl = document.getElementById("spk-recent");
@@ -194,6 +195,7 @@ function renderRecent(items) {
           jump,
           el("span", { class: "muted", text: ` · ${prettyApp(item.process)}` }),
           item.language ? el("span", { class: "muted", text: ` (${item.language})` }) : null,
+          makeClipButton(item.clip_id),
           tagBtn,
         ),
         el("p", { text: item.text }),
@@ -202,11 +204,58 @@ function renderRecent(items) {
   }
 }
 
+function renderWarnings(pairs) {
+  if (!warningsEl) return;
+  warningsEl.replaceChildren();
+  if (!pairs || !pairs.length) {
+    warningsEl.hidden = true;
+    return;
+  }
+  warningsEl.hidden = false;
+  warningsEl.append(
+    el("h2", { text: "Posibles voces duplicadas o muy parecidas" }),
+    el("p", {
+      class: "muted hint",
+      text: "Estos perfiles tienen vectores muy cercanos; si son la misma persona conviene fusionarlos.",
+    }),
+  );
+  const wrap = el("div", { class: "similar-pairs-list" });
+  for (const p of pairs) {
+    const mergeBtn = el("button", {
+      type: "button",
+      class: "btn-subtle",
+      text: `Fusionar «${p.name_b}» en «${p.name_a}»`,
+      onclick: async () => {
+        if (!confirm(`¿Fusionar '${p.name_b}' dentro de '${p.name_a}'?`)) return;
+        mergeBtn.disabled = true;
+        try {
+          const { status, body } = await api(`/api/speakers/${p.id_b}/merge`, {
+            method: "POST",
+            body: JSON.stringify({ target_id: p.id_a }),
+          });
+          if (status === 200 && body.ok) await loadSpeakers();
+          else mergeBtn.disabled = false;
+        } catch {
+          mergeBtn.disabled = false;
+        }
+      },
+    });
+    wrap.append(
+      el("div", { class: "similar-pair-row" },
+        el("span", { text: `${p.name_a} ↔ ${p.name_b} (similitud ${p.similarity.toFixed(2)})` }),
+        mergeBtn,
+      ),
+    );
+  }
+  warningsEl.append(wrap);
+}
+
 async function loadSpeakers() {
   try {
     const { body } = await api("/api/speakers");
     spState = body;
     renderBanner(body);
+    renderWarnings(body.similar_pairs || []);
     const st = body.stats || {};
     statsEl.textContent = `${st.identified || 0}/${st.with_embedding || 0} segmentos identificados`;
     renderSpeakersList(body.speakers || []);

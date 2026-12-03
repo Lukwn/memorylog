@@ -115,7 +115,8 @@ async function refresh() {
       ["Capturas de pantalla", formatBytes(d.screenshots_bytes)],
       ["Cola de audio pendiente", formatBytes(d.audio_spool_bytes)],
       ["Archivo de audio (WAV)", formatBytes(d.audio_archive_bytes)],
-      ["Modelos de Whisper", formatBytes(d.models_bytes)],
+      ["Clips de vista previa (voces)", formatBytes(d.voice_clips_bytes || 0)],
+      ["Modelos locales (Whisper / voces)", formatBytes(d.models_bytes)],
     ]);
   }
 }

@@ -174,7 +174,8 @@ function renderDetail(detail) {
         `${p.label} · ${duration(p.speech_ms)}`,
         canLabel ? el("span", { class: "muted", text: " ✎" }) : null,
       );
-      partBox.append(chip);
+      const clipBtn = makeClipButton(p.clip_id);
+      partBox.append(clipBtn ? el("span", { class: "participant-item" }, chip, clipBtn) : chip);
     }
   } else {
     partBox.hidden = true;
@@ -218,7 +219,11 @@ function renderDetail(detail) {
         el("div", { class: `transcript-row${isMe ? " speaker-me" : " speaker-other"}` },
           el("div", { class: "transcript-meta" },
             badge,
-            jump,
+            el("span", { class: "transcript-meta-right" },
+              makeClipButton(s.clip_id),
+              " ",
+              jump,
+            ),
           ),
           el("p", { text: s.text }),
         ),

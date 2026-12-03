@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from memorylog.audio.clips import save_clips_from_wav
 from memorylog.audio.hallucinations import confidence, filter_segments, is_echo
 from memorylog.audio.speakers import match_speaker, pack_embedding, unpack_embedding
 from memorylog.audio.spool import Spool
@@ -66,6 +67,10 @@ def ingest_results(
     *,
     speakers_enabled: bool = True,
     speaker_threshold: float = 0.55,
+    clips_dir: Path | None = None,
+    clip_cache_hours: int = 48,
+    clip_cache_max_mb: int = 50,
+    clip_max_s: float = 5.0,
 ) -> int:
     """Insert finished transcriptions and clean the spool. Idempotent per chunk.
 
@@ -107,13 +112,42 @@ def ingest_results(
                         sp_conf = round(score, 4)
                 db_rows.append((start, end, text, conf, sp_id, sp_conf, emb_blob))
 
-            inserted += store.add_audio_segments(
+            added = store.add_audio_segments(
                 key, meta.source, meta.source_process, result.language, db_rows
             )
+            inserted += added
+            if (
+                added > 0
+                and speakers_enabled
+                and meta.source == "system"
+                and callable(getattr(store, "apply_speaker_continuity", None))
+            ):
+                store.apply_speaker_continuity(meta.start_ts, meta.end_ts)
+            wav_path = spool.wav_path(key)
+            if (
+                added > 0
+                and clips_dir is not None
+                and clip_cache_hours > 0
+                and meta.source == "system"
+                and wav_path.is_file()
+                and callable(getattr(store, "chunk_segment_spans", None))
+            ):
+                try:
+                    spans = store.chunk_segment_spans(key)
+                    save_clips_from_wav(
+                        wav_path,
+                        meta.start_ts,
+                        spans,
+                        clips_dir,
+                        max_s=clip_max_s,
+                        max_mb=clip_cache_max_mb,
+                    )
+                except Exception as exc:
+                    log.debug("saving voice clips skipped: %s", describe_error(exc))
             if archive_dir is not None:
                 day_dir = archive_dir / f"{to_local(meta.start_ts):%Y-%m-%d}"
                 day_dir.mkdir(parents=True, exist_ok=True)
-                os.replace(spool.wav_path(key), day_dir / f"{key}.wav")
+                os.replace(wav_path, day_dir / f"{key}.wav")
             spool.remove(key, keep_wav=archive_dir is not None)
         except FileNotFoundError:
             spool.remove(key)

@@ -161,6 +161,8 @@ class AudioConfig(_Section):
     worker_stall_s: int = Field(300, ge=60, le=3600)
     max_spool_mb: int = Field(500, ge=50, le=10000)
     attribute_process: bool = True
+    loopback_mode: Literal["all", "include", "exclude"] = "all"
+    loopback_processes: list[str] = Field(default_factory=list)
     excerpt_chars: int = Field(300, ge=40)
 
 
@@ -179,6 +181,15 @@ class SpeakersConfig(_Section):
     cluster_unknown: bool = True
     cluster_threshold: float = Field(0.58, ge=0.2, le=0.99)
     self_name: str = "Tú"
+    clip_cache_hours: int = Field(48, ge=0, le=720)
+    clip_cache_max_mb: int = Field(50, ge=5, le=1000)
+    clip_max_s: float = Field(5.0, ge=1.0, le=15.0)
+
+
+class SemanticConfig(_Section):
+    enabled: bool = True
+    model: Literal["multilingual-e5-small", "multilingual-minilm"] = "multilingual-e5-small"
+    min_score: float = Field(0.35, ge=0.05, le=0.95)
 
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -216,6 +227,7 @@ class Settings(BaseSettings):
     timeline: TimelineConfig = Field(default_factory=TimelineConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     speakers: SpeakersConfig = Field(default_factory=SpeakersConfig)
+    semantic: SemanticConfig = Field(default_factory=SemanticConfig)
     ocr: OcrConfig = Field(default_factory=OcrConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
@@ -333,6 +345,8 @@ worker_idle_exit_s = 300   # el transcriptor libera memoria tras este tiempo sin
 worker_stall_s = 300       # reiniciar el transcriptor si no progresa durante estos segundos
 max_spool_mb = 500         # límite de disco para trozos pendientes en audio_spool (MB)
 attribute_process = true   # detectar qué aplicación emitía el sonido
+loopback_mode = "all"      # "all" (todo), "exclude" (excluir apps) o "include" (solo estas apps)
+loopback_processes = []    # procesos para exclude/include (ej. ["League of Legends.exe"])
 excerpt_chars = 300        # longitud de los extractos en get_pending
 
 [speakers]
@@ -343,6 +357,14 @@ min_segment_s = 0.8                   # duración mínima (s) de un segmento par
 cluster_unknown = true                # agrupar voces sin identificar en llamadas (Voz 1, Voz 2…)
 cluster_threshold = 0.58              # similitud mínima para agrupar una voz desconocida
 self_name = "Tú"                      # etiqueta para tu micrófono en transcripciones de llamadas
+clip_cache_hours = 48                 # horas de caché de clips para escuchar voces (0 = off)
+clip_cache_max_mb = 50                # tope en disco para la caché de clips de voz (MB)
+clip_max_s = 5.0                      # duración máxima de cada clip de vista previa (s)
+
+[semantic]
+enabled = true                        # búsqueda por significado usando vectores locales (ONNX)
+model = "multilingual-e5-small"       # descárgalo con `memorylog search download-model`
+min_score = 0.35                      # similitud coseno mínima (0.05-0.95) por resultado
 
 [ocr]
 enabled = true             # texto de las capturas nuevas (OCR de Windows, local)

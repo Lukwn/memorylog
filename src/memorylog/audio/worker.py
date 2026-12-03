@@ -11,6 +11,7 @@ import ctypes
 import hashlib
 import logging
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -115,6 +116,81 @@ def _slice_segment_speech(
         joined = np.concatenate(parts, axis=0)
         return joined if joined.size >= min_samples else None
     return samples[lo:hi] if (hi - lo) >= min_samples else None
+
+
+_SENTENCE_SPLIT_RX = re.compile(r"(?<=[.!?…])\s+")
+
+
+def _split_multivoice_segment(
+    samples: np.ndarray,
+    seg: SegmentResult,
+    speech_chunks: list[dict] | None,
+    embedder,
+    min_samples: int,
+    *,
+    min_split_s: float = 6.0,
+    split_threshold: float = 0.45,
+) -> list[SegmentResult]:
+    """Split a long multi-sentence segment in two if first vs second half voice diverges."""
+    dur_s = seg.end_s - seg.start_s
+    if dur_s < min_split_s:
+        return [seg]
+    text = seg.text.strip()
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RX.split(text) if s.strip()]
+    if len(sentences) < 2:
+        return [seg]
+
+    total_chars = sum(len(s) for s in sentences)
+    if total_chars <= 0:
+        return [seg]
+    best_k = 1
+    best_diff = 1.0
+    acc = 0
+    for idx in range(1, len(sentences)):
+        acc += len(sentences[idx - 1])
+        diff = abs(acc / total_chars - 0.5)
+        if diff < best_diff:
+            best_diff = diff
+            best_k = idx
+
+    left_text = " ".join(sentences[:best_k]).strip()
+    right_text = " ".join(sentences[best_k:]).strip()
+    ratio = sum(len(s) for s in sentences[:best_k]) / total_chars
+    min_ratio = (min_samples / TARGET_RATE) / dur_s
+    if ratio < min_ratio or (1.0 - ratio) < min_ratio:
+        return [seg]
+    mid_s = seg.start_s + dur_s * ratio
+    left_audio = _slice_segment_speech(samples, seg.start_s, mid_s, speech_chunks, min_samples)
+    right_audio = _slice_segment_speech(samples, mid_s, seg.end_s, speech_chunks, min_samples)
+    if left_audio is None or right_audio is None:
+        return [seg]
+    v_left = embedder.embed(left_audio)
+    v_right = embedder.embed(right_audio)
+    if v_left is None or v_right is None:
+        return [seg]
+    sim = float(np.dot(v_left, v_right))
+    if sim >= split_threshold:
+        return [seg]
+    return [
+        SegmentResult(
+            start_s=seg.start_s,
+            end_s=mid_s,
+            text=left_text,
+            avg_logprob=seg.avg_logprob,
+            no_speech_prob=seg.no_speech_prob,
+            compression_ratio=seg.compression_ratio,
+            embedding=[round(float(x), 5) for x in v_left],
+        ),
+        SegmentResult(
+            start_s=mid_s,
+            end_s=seg.end_s,
+            text=right_text,
+            avg_logprob=seg.avg_logprob,
+            no_speech_prob=seg.no_speech_prob,
+            compression_ratio=seg.compression_ratio,
+            embedding=[round(float(x), 5) for x in v_right],
+        ),
+    ]
 
 
 def whisper_transcriber(
@@ -223,7 +299,21 @@ def whisper_transcriber(
         ]
 
         if embedder is not None and source == "system" and out:
+            split_out: list[SegmentResult] = []
             for seg in out:
+                try:
+                    split_out.extend(
+                        _split_multivoice_segment(
+                            samples, seg, speech_chunks, embedder, min_spk_samples
+                        )
+                    )
+                except Exception as exc:
+                    log.warning("speaker split failed: %s", describe_error(exc))
+                    split_out.append(seg)
+            out = split_out
+            for seg in out:
+                if seg.embedding is not None:
+                    continue
                 try:
                     seg_audio = _slice_segment_speech(
                         samples, seg.start_s, seg.end_s, speech_chunks, min_spk_samples

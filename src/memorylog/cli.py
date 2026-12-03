@@ -80,6 +80,31 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="reevaluar también segmentos ya asignados automáticamente",
     )
+    spk_sub.add_parser(
+        "check", help="diagnostica similitud entre perfiles registrados para detectar solapamientos"
+    )
+
+    sem = sub.add_parser("search", help="búsqueda semántica local (ONNX) e indexación")
+    sem_sub = sem.add_subparsers(dest="search_command", required=True)
+    sem_dl = sem_sub.add_parser("download-model", help="descarga el modelo ONNX semántico")
+    sem_dl.add_argument(
+        "--model", default=None, help="nombre del modelo (multilingual-e5-small...)"
+    )
+    sem_idx = sem_sub.add_parser("index", help="indexa segmentos de audio y notas de reuniones")
+    sem_idx.add_argument(
+        "--limit", type=int, default=None, help="máximo de elementos por ejecución"
+    )
+    sem_sub.add_parser("status", help="estado del modelo semántico e índice vectorial")
+    sem_q = sem_sub.add_parser("query", help="busca en la actividad (exacta, semántica o híbrida)")
+    sem_q.add_argument("query_text", help="texto o concepto a buscar")
+    sem_q.add_argument(
+        "--mode",
+        choices=["keyword", "semantic", "hybrid"],
+        default="hybrid",
+        help="modo de búsqueda",
+    )
+    sem_q.add_argument("--speaker", default=None, help="filtrar por persona")
+    sem_q.add_argument("--limit", type=int, default=20, help="máximo de resultados")
 
     ui = sub.add_parser("ui", help="interfaz web local (127.0.0.1)")
     ui.add_argument("--no-browser", action="store_true", help="no abrir el navegador")
@@ -206,6 +231,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "speakers":
         return _speakers_command(args, settings)
+
+    if args.command == "search":
+        return _search_command(args, settings)
 
     if args.command == "ui":
         from memorylog.ui.server import run_ui
@@ -610,6 +638,103 @@ def _speakers_command(args, settings) -> int:
         _print(f"Re-identificación completada: {updated} segmento(s) actualizado(s).")
         return 0
 
+    if cmd == "check":
+        warn_thr = max(0.35, spk_cfg.threshold - 0.05)
+        pairs = spk_db.speaker_similarity_pairs(
+            db_path, min_similarity=0.0, warn_threshold=warn_thr
+        )
+        if not pairs:
+            _print("Se necesitan al menos 2 perfiles con muestras para comparar similitud.")
+            return 0
+        lines = [
+            f"Comparativa entre perfiles (umbral: {spk_cfg.threshold:.2f}"
+            f" · aviso desde {warn_thr:.2f}):"
+        ]
+        warned = False
+        for p in pairs:
+            mark = " [AVISO: posible duplicado]" if p["warning"] else ""
+            if p["warning"]:
+                warned = True
+            lines.append(f"  {p['name_a']} ↔ {p['name_b']}: {p['similarity']:.3f}{mark}")
+        if warned:
+            lines.append(
+                "Sugerencia: fusiona los pares marcados con "
+                "`memorylog speakers merge <origen> <destino>`."
+            )
+        _print("\n".join(lines))
+        return 0
+
+    return 1
+
+
+def _search_command(args, settings) -> int:
+    from memorylog import search_semantic
+    from memorylog.db.store import Store
+    from memorylog.mcp_server import Tools
+
+    cmd = args.search_command
+    sem_cfg = settings.semantic
+    models_root = settings.paths.models
+    db_path = settings.paths.db
+
+    if cmd == "download-model":
+        model_name = args.model or sem_cfg.model
+        spec = search_semantic.SEMANTIC_MODELS.get(model_name)
+        if spec is None:
+            supported = ", ".join(search_semantic.SEMANTIC_MODELS)
+            _print(f"Modelo desconocido '{model_name}'. Disponibles: {supported}.")
+            return 2
+        _print(f"Descargando modelo semántico '{model_name}' (~{spec['size_mb']} MB)…")
+        dest = search_semantic.download_semantic_model(models_root, model_name)
+        _print(f"Modelo listo en {dest}")
+        return 0
+
+    if cmd == "status":
+        present = search_semantic.is_semantic_model_present(models_root, sem_cfg.model)
+        st = search_semantic.semantic_stats(db_path, sem_cfg.model)
+        lines = [
+            f"Búsqueda semántica: {'activada' if sem_cfg.enabled else 'desactivada'}"
+            f" · modelo: {sem_cfg.model}"
+            f" ({'descargado' if present else 'no descargado'})"
+            f" · umbral: {sem_cfg.min_score}",
+            f"Índice vectorial: {st['indexed_audio']}/{st['total_audio']} audios · "
+            f"{st['indexed_meetings']}/{st['total_meetings']} reuniones",
+        ]
+        _print("\n".join(lines))
+        return 0
+
+    if cmd == "index":
+        if not search_semantic.is_semantic_model_present(models_root, sem_cfg.model):
+            _print(
+                f"Falta el modelo semántico '{sem_cfg.model}': "
+                f"ejecuta `memorylog search download-model --model {sem_cfg.model}`."
+            )
+            return 1
+        Store(db_path).close()  # ensure DB exists and is migrated to v8
+        embedder = search_semantic.OnnxTextEmbedder(
+            search_semantic.semantic_model_dir(models_root, sem_cfg.model),
+            sem_cfg.model,
+            cpu_threads=settings.audio.cpu_threads,
+        )
+        counts = search_semantic.index_semantic_db(db_path, embedder, max_items=args.limit)
+        _print(
+            f"Indexación semántica completada: {counts['audio']} audio(s), "
+            f"{counts['meeting']} reunión(es) ({counts['total']} en total)."
+        )
+        return 0
+
+    if cmd == "query":
+        tools = Tools(
+            db_path=db_path,
+            cfg=settings.timeline,
+            excerpt_chars=settings.audio.excerpt_chars,
+            speakers_cfg=settings.speakers,
+            semantic_cfg=sem_cfg,
+            models_dir=models_root,
+        )
+        _print(tools.search(args.query_text, speaker=args.speaker, mode=args.mode))
+        return 0
+
     return 1
 
 
@@ -719,7 +844,8 @@ def _db_command(args, settings) -> int:
             "capturas": _dir_bytes(settings.paths.screenshots),
             "cola de audio": _dir_bytes(settings.paths.audio_spool),
             "audio archivado": _dir_bytes(settings.paths.audio_archive),
-            "modelos Whisper": _dir_bytes(settings.paths.models),
+            "clips de voces": _dir_bytes(settings.paths.voice_clips),
+            "modelos": _dir_bytes(settings.paths.models),
             "exportación diaria": _dir_bytes(settings.paths.daily),
             "logs": _dir_bytes(settings.paths.logs),
         }
@@ -739,6 +865,7 @@ def _db_command(args, settings) -> int:
             f"  audio_segments: {stats['audio_segments']}",
             f"  meetings: {stats['meetings']}",
             f"  speakers: {stats['speakers']}",
+            f"  semantic_embeddings: {stats['semantic_embeddings']}",
             f"  search_fts: {stats['search_fts']}",
             f"  cursors: {stats['cursors']}",
             "Uso de disco en carpeta de datos:",
@@ -903,6 +1030,22 @@ def _doctor_command(config_path: Path) -> int:
         )
     else:
         lines.append("  [INFO] Voces: desactivado en configuración")
+
+    if settings.semantic.enabled:
+        from memorylog import search_semantic
+
+        sem_present = search_semantic.is_semantic_model_present(
+            settings.paths.models, settings.semantic.model
+        )
+        sem_tag = "OK" if sem_present else "INFO"
+        st = search_semantic.semantic_stats(db_path, settings.semantic.model)
+        lines.append(
+            f"  [{sem_tag}] Búsqueda semántica: modelo '{settings.semantic.model}'"
+            f" ({'presente' if sem_present else 'no descargado'})"
+            f" · {st['indexed_audio']}/{st['total_audio']} audios indexados"
+        )
+    else:
+        lines.append("  [INFO] Búsqueda semántica: desactivado en configuración")
 
     from memorylog.ui import launcher as ui_launcher
 

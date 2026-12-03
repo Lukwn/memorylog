@@ -2,7 +2,12 @@
 {% block title %}Buscar{% endblock %}
 {% block content %}
 <form id="search-form" class="search-form">
-  <input id="q" type="search" placeholder="Palabras a buscar (todas deben aparecer; «term*» busca por prefijo)" required autofocus>
+  <input id="q" type="search" placeholder="Palabras o significado a buscar…" required autofocus>
+  <select id="mode" aria-label="Modo de búsqueda">
+    <option value="keyword">Exacta (FTS)</option>
+    <option value="semantic">Semántica</option>
+    <option value="hybrid">Híbrida</option>
+  </select>
   <select id="kind" aria-label="Tipo">
     <option value="all">Todo</option>
     <option value="title">Títulos de ventana</option>
@@ -10,6 +15,10 @@
     <option value="ocr">Texto en pantalla</option>
   </select>
   <input id="app" type="text" placeholder="App (ej. teams, code)" aria-label="Filtrar por aplicación">
+  <select id="speaker" aria-label="Filtrar por persona">
+    <option value="">Todas las personas</option>
+    <option value="tú">Tú (micrófono)</option>
+  </select>
   <select id="sort" aria-label="Ordenar por">
     <option value="recent">Más recientes</option>
     <option value="relevance">Relevancia</option>
@@ -26,6 +35,7 @@
     <button type="button" data-date-preset="all" class="tab active">Todo</button>
   </div>
 </div>
+<div id="semantic-bar" class="semantic-bar muted" hidden></div>
 <p id="count" class="muted"></p>
 <ol id="results" class="results"></ol>
 <div class="load-more-wrap">

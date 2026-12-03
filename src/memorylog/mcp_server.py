@@ -13,7 +13,7 @@ from pathlib import Path
 from memorylog import __version__
 from memorylog.audio.hallucinations import normalise
 from memorylog.audio.spool import Spool
-from memorylog.config import Settings, SpeakersConfig, TimelineConfig
+from memorylog.config import SemanticConfig, Settings, SpeakersConfig, TimelineConfig
 from memorylog.db import speakers as spk_db
 from memorylog.db.queries import Reader, advance_cursor, update_meeting_meta
 from memorylog.logging_setup import describe_error
@@ -63,7 +63,7 @@ profile, get_screen_text + get_screenshot_ocr(shot_id) for OCR,
 get_stats(start, end, group_by=app|day|hour) for time breakdowns, get_context(ts, minutes)
 for surrounding activity around a search hit or timestamp, get_status for collector/queue
 health, and search(query, kind=all|title|audio|screen, app?, speaker?, sort=recent|relevance,
-after?) for full-text lookup (supports "quoted phrases" and prefix*).
+after?, mode=keyword|semantic|hybrid) for full-text and meaning-based lookup.
 Long outputs are paginated: when a result ends with "Hay más", call the tool again as
 indicated (with `after`). Outputs are compact Spanish text: '[actividad excluida]' marks
 private windows, '🪟' window titles, '♪' audio transcripts, '🖼' screen OCR, '📞' meetings.
@@ -89,6 +89,24 @@ class Tools:
     cursor: str = CURSOR
     spool_dir: Path | None = None
     speakers_cfg: SpeakersConfig = field(default_factory=SpeakersConfig)
+    semantic_cfg: SemanticConfig = field(default_factory=SemanticConfig)
+    models_dir: Path | None = None
+    semantic_embedder: object | None = None
+
+    def _get_semantic_embedder(self):
+        if self.semantic_embedder is not None:
+            return self.semantic_embedder
+        if not self.semantic_cfg.enabled or self.models_dir is None:
+            return None
+        from memorylog import search_semantic
+
+        if not search_semantic.is_semantic_model_present(self.models_dir, self.semantic_cfg.model):
+            return None
+        self.semantic_embedder = search_semantic.OnnxTextEmbedder(
+            search_semantic.semantic_model_dir(self.models_dir, self.semantic_cfg.model),
+            self.semantic_cfg.model,
+        )
+        return self.semantic_embedder
 
     def _reader(self) -> Reader | None:
         if not self.db_path.exists():
@@ -1122,11 +1140,14 @@ class Tools:
         speaker: str | None = None,
         sort: str = "recent",
         after: str | None = None,
+        mode: str = "keyword",
     ) -> str:
         if kind not in SEARCH_KINDS:
             return f"Tipo no válido: usa uno de {', '.join(SEARCH_KINDS)}."
         if sort not in ("recent", "relevance"):
             return "Orden no válido: usa 'recent' o 'relevance'."
+        if mode not in ("keyword", "semantic", "hybrid"):
+            return "Modo no válido: usa 'keyword', 'semantic' o 'hybrid'."
         reader = self._reader()
         if reader is None:
             return NO_DATA
@@ -1135,14 +1156,14 @@ class Tools:
         after_ts: int | None = None
         offset = 0
         if after:
-            if sort == "relevance":
+            if sort == "relevance" or mode != "keyword":
                 try:
                     offset = int(after)
                     if offset < 0:
                         raise ValueError
                 except ValueError:
                     reader.close()
-                    return "Cursor 'after' no válido para sort='relevance' (esperado entero >= 0)."
+                    return "Cursor 'after' no válido (esperado entero >= 0)."
             else:
                 try:
                     after_ts = parse_time(after)
@@ -1150,6 +1171,101 @@ class Tools:
                     reader.close()
                     return "Cursor 'after' no válido: usa ISO 8601."
         page_limit = 200
+        if mode in ("semantic", "hybrid"):
+            schema_v = reader.schema_version
+            reader.close()
+            if mode == "semantic" and schema_v < 8:
+                return (
+                    "La base de datos aún no tiene esquema v8 para búsqueda semántica; "
+                    "reinicia el colector."
+                )
+            embedder = self._get_semantic_embedder() if schema_v >= 8 else None
+            if mode == "semantic" and embedder is None:
+                return (
+                    f"Búsqueda semántica no disponible: descarga el modelo con "
+                    f"`memorylog search download-model --model {self.semantic_cfg.model}` "
+                    "e indexa con `memorylog search index`."
+                )
+            from memorylog import search_semantic
+
+            sem_hits = (
+                search_semantic.semantic_search(
+                    self.db_path,
+                    query,
+                    embedder,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    kinds=SEARCH_KINDS[kind],
+                    app=app,
+                    speaker=speaker,
+                    limit=page_limit + offset + 1,
+                    min_score=self.semantic_cfg.min_score,
+                )
+                if embedder is not None
+                else []
+            )
+            if mode == "semantic":
+                sliced = sem_hits[offset : offset + page_limit]
+                more = len(sem_hits) > offset + page_limit
+                if not sliced:
+                    return "Sin resultados semánticos."
+                groups = group_hits([h for h, _ in sliced])
+                head = f"{_plural(len(groups), 'resultado')} semánticos (por similitud):"
+                lines = [g.render() for g in groups]
+                next_off = offset + len(sliced)
+                tail = (
+                    [
+                        f"Hay más resultados: search(query={query!r}, "
+                        f"mode='semantic', after={next_off!r})"
+                    ]
+                    if more
+                    else []
+                )
+                return fit_output([head], lines, tail, self.cfg.max_output_chars)
+
+            # hybrid mode
+            r2 = self._reader()
+            fts_hits = []
+            if r2 is not None:
+                try:
+                    fts_hits = r2.search(
+                        _fts_query(query),
+                        start_ts,
+                        end_ts,
+                        limit=page_limit + offset + 1,
+                        kinds=SEARCH_KINDS[kind],
+                        app=app,
+                        speaker=speaker,
+                        sort="relevance",
+                        offset=0,
+                    )
+                except sqlite3.OperationalError:
+                    fts_hits = []
+                finally:
+                    r2.close()
+            merged = search_semantic.hybrid_merge(fts_hits, sem_hits, limit=page_limit + offset + 1)
+            sliced_h = merged[offset : offset + page_limit]
+            if not sliced_h:
+                return "Sin resultados."
+            groups = group_hits(sliced_h)
+            note = (
+                " (solo exacta; ejecuta `memorylog search download-model` para activar semántica)"
+                if embedder is None
+                else ""
+            )
+            head = f"{_plural(len(groups), 'resultado')} híbridos{note}:"
+            lines = [g.render() for g in groups]
+            next_off_h = offset + len(sliced_h)
+            tail = (
+                [
+                    f"Hay más resultados: search(query={query!r}, "
+                    f"mode='hybrid', after={next_off_h!r})"
+                ]
+                if len(merged) > offset + page_limit
+                else []
+            )
+            return fit_output([head], lines, tail, self.cfg.max_output_chars)
+
         try:
             hits = reader.search(
                 _fts_query(query),
@@ -1260,7 +1376,7 @@ def _plural_es(n: int, singular: str, plural: str) -> str:
 
 
 SEARCH_KINDS = {"all": None, "title": ("title",), "audio": ("audio",), "screen": ("ocr",)}
-ICONS = {"title": "🪟", "audio": "♪", "ocr": "🖼"}
+ICONS = {"title": "🪟", "audio": "♪", "ocr": "🖼", "meeting": "📞"}
 GROUP_WINDOW_MS = 10 * 60_000
 
 
@@ -1294,6 +1410,9 @@ def _who(hit) -> tuple[str, int]:
         return who, 0
     if hit.shot is not None:
         return hit.shot.process_name or "pantalla", 0
+    if getattr(hit, "meeting", None) is not None:
+        m = hit.meeting
+        return m.service or m.app or "reunión", m.duration_ms
     return "?", 0
 
 
@@ -1355,6 +1474,8 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         cursor=resolved_cursor,
         spool_dir=settings.paths.audio_spool,
         speakers_cfg=settings.speakers,
+        semantic_cfg=settings.semantic,
+        models_dir=settings.paths.models,
     )
     server = MCPServer("memorylog", version=__version__, instructions=INSTRUCTIONS)
 
@@ -1523,18 +1644,20 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         speaker: str | None = None,
         sort: str = "recent",
         after: str | None = None,
+        mode: str = "keyword",
     ) -> str:
-        """Full-text search over window titles, audio transcripts and on-screen text (OCR).
+        """Full-text or semantic search over window titles, audio transcripts, meetings and OCR.
 
-        All terms must match; '"exact phrase"' matches a phrase; 'term*' = prefix search.
-        Accents are ignored. kind: 'all' (default), 'title' (🪟), 'audio' (♪) or 'screen' (🖼).
+        All terms must match in keyword mode; '"exact phrase"' matches a phrase; 'term*' = prefix.
+        kind: 'all' (default), 'title' (🪟), 'audio' (♪) or 'screen' (🖼).
         app: optional process name filter (case-insensitive, e.g. 'code.exe').
         speaker: optional speaker name filter for audio transcripts (e.g. 'Carlos' or 'Tú').
         sort: 'recent' (default, newest first) or 'relevance' (FTS5 BM25 ranking).
+        mode: 'keyword' (default, FTS5), 'semantic' (meaning/concept vector search), or 'hybrid'.
         after: pagination cursor printed at the end when there are more results.
         """
         return tools.search(
-            query, start, end, kind, app=app, speaker=speaker, sort=sort, after=after
+            query, start, end, kind, app=app, speaker=speaker, sort=sort, after=after, mode=mode
         )
 
     @server.tool()

@@ -17,6 +17,8 @@ uv run memorylog export [--date D]        # regenerate one day's Markdown
 uv run memorylog autostart on|off|status  # Startup-folder shortcut
 uv run memorylog audio download-model     # the ONLY network call (asks for confirmation)
 uv run memorylog audio status | benchmark FILE.wav [--model M --threads N --device cuda --compute-type float32]
+uv run memorylog speakers status|list|check|enroll|rename|merge|delete|reidentify
+uv run memorylog search download-model|index|status|query
 uv run memorylog ui [--no-browser]        # web UI on 127.0.0.1 (port/token in <data>/ui.json)
 uv run memorylog ui-hosts status|install|remove  # [ui] host_name -> 127.0.0.1 in the hosts file (UAC)
 uv run memorylog ocr status               # OCR state counts and installed Windows OCR languages
@@ -50,18 +52,19 @@ Four processes; SQLite DB in WAL mode:
   `SetConsoleCtrlHandler`.
 - **Audio worker** (`audio/worker.py`, `memorylog audio-worker`): low-priority subprocess
   spawned by the daemon when the spool has chunks; loads faster-whisper from a local path
-  (`HF_HUB_OFFLINE=1`), optionally extracts per-segment ONNX speaker embeddings (`audio/speakers.py`,
-  pure-NumPy Kaldi 80-fbank + `onnxruntime`) for all system audio segments >= `min_segment_s`,
-  writes `<key>.result.json` into the spool, never touches the DB, exits after `worker_idle_exit_s`.
+  extracts per-segment ONNX speaker embeddings (`audio/speakers.py`, pure-NumPy Kaldi 80-fbank +
+  `onnxruntime`, splitting long multi-voice segments) for all system audio segments >=
+  `min_segment_s`, writes `<key>.result.json` into the spool, never touches the DB, exits after
+  `worker_idle_exit_s`.
 - **MCP server** (`mcp_server.py`, `mcp` 2.x `MCPServer`): opens the DB read-only
   (`mode=ro`), except for narrow validated writes (`advance_cursor`, `update_meeting_meta`,
   and `db/speakers.py` voice labeling/renaming). Exposes 17 tools (`get_timeline`,
   `get_audio_transcript`, `get_screen_text`, `get_screenshot_ocr`, `get_meetings`,
   `get_meeting_transcript`, `update_meeting`, `get_speakers`, `get_unidentified_voices`,
   `label_speaker`, `rename_speaker`, `get_context`, `get_stats`, `get_status`, `get_pending`,
-  `search` [with `app`, `speaker`, `sort=recent|relevance`, `after`, quoted phrases],
-  `mark_processed`). Clients start and kill it at will, so it must never host capture.
-  Tolerates older, unmigrated v1–v6 DBs.
+  `search` [with `app`, `speaker`, `sort=recent|relevance`, `mode=keyword|semantic|hybrid`,
+  `after`, quoted phrases], `mark_processed`). Clients start and kill it at will, so it must
+  never host capture. Tolerates older, unmigrated v1–v7 DBs.
 - **Web UI** (`ui/server.py`, FastAPI + Jinja2, vanilla JS/SVG in `ui/static`): with
   `[ui] always_on` (default) the daemon's `launcher.UiSupervisor` spawns it at start,
   respawns it if it dies (30 s check), restarts it when `port`/`host_name` change and stops
@@ -80,27 +83,30 @@ Window flow: `probe.py` (Win32) -> `sessionizer.classify` -> `Sessionizer.observ
 Screenshots: `screenshots.py` (mss -> resize -> pHash dedup -> JPEG, `ocr_state='pending'`)
 -> `ocr/worker.py` (Windows.Media.Ocr via pywinrt; line-Jaccard dedup vs previous text of
 the same monitor -> `same`; FTS kind `ocr`).
-Audio flow: `capture.py` (pyaudiowpatch loopback, float32) -> `resample.py` (16 kHz) ->
-`chunker.py` (energy gate, cut at silence, <=30 s) -> `attribution.py` (pycaw peaks; drop
+Audio flow: `capture.py` (pyaudiowpatch loopback, or Win11 per-process WASAPI loopback via
+`process_loopback.py` when `loopback_mode` is include/exclude, float32) -> `resample.py` (16 kHz)
+-> `chunker.py` (energy gate, cut at silence, <=30 s) -> `attribution.py` (pycaw peaks; drop
 chunk if an excluded process sounded) -> `spool.py` (wav + json) -> worker -> `ingest.py`
-(`hallucinations.py` filter) -> `audio_segments` + FTS.
-Reading/rendering: `db/queries.py` -> `timeline.py` (blocks + `♪` audio spans, compact
-Spanish text) -> MCP / `export_md.py`.
+(`hallucinations.py` filter, optional `clips.py` temporary preview WAVs + continuity) ->
+`audio_segments` + FTS.
+Reading/rendering: `db/queries.py` + `search_semantic.py` (ONNX text embeddings + hybrid RRF) ->
+`timeline.py` (blocks + `♪` audio spans, compact Spanish text) -> MCP / `export_md.py`.
 
-Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 7):
+Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 8):
 `window_sessions` (state: active|idle|locked|paused|excluded; non-active rows have NULL
 process/title), `screenshots` (`ocr_state`: none|pending|done|same|missing|error),
 `audio_segments` (UNIQUE(chunk_key, start_ts), `fts_rowid` for O(1) echo FTS deletion; v7 adds
 `speaker_id`, `speaker_confidence`, `speaker_manual`, `embedding` BLOB),
 `speakers` / `speaker_samples` (v7: enrolled voice centroids + samples),
+`semantic_embeddings` (v8: ONNX dense vectors for audio segments & meeting notes),
 `meetings` (v4: detected calls, app name only; v6 adds `service`, user-editable `title`
 and `notes` idempotently via `PRAGMA table_info`), `cursors` (`last_ts` for sessions,
 `last_audio_id` for audio: transcription lags, so audio uses a contiguous id prefix),
 `search_fts` (FTS5, kind = title|audio|ocr). v5 adds hot-path partial/composite indexes;
 connections set `PRAGMA cache_size=-16000` and `temp_store=MEMORY`; `Store.optimize()`
 runs daily `PRAGMA optimize`, passive WAL checkpoint, and FTS5 optimize; `Store.purge()`
-performs filtered dry-run/apply deletion across all tables, FTS and disk files. Timestamps
-are INTEGER epoch milliseconds; users see local time.
+performs filtered dry-run/apply deletion across all tables, FTS, `semantic_embeddings`, and disk
+files (including `voice_clips/`). Timestamps are INTEGER epoch milliseconds; users see local time.
 
 ## Rules
 

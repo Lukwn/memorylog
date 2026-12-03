@@ -196,7 +196,10 @@ screen_processes = ["ms-teams.exe"]   # Teams nuevo; el clásico era "Teams.exe"
   ±3 s (`echo_window_s`), se queda solo el del sistema, que es más limpio y está atribuido
   a la aplicación.
 - **Qué aplicación sonaba**: se mide el nivel de cada sesión de audio de Windows (pycaw)
-  y se anota la que más sonó.
+  y se anota la que más sonó. En Windows 11 también puedes usar `loopback_mode`
+  (`"exclude"` con `loopback_processes = ["League of Legends.exe"]`, o `"include"` con
+  `["Discord.exe"]`) para excluir el audio de un juego o capturar solo una app concreta
+  mediante WASAPI Process Loopback.
 - **Batería, afinidad híbrida y vigilancia del worker**: en portátil con batería,
   `battery_mode` (`"throttle"` por defecto, `"pause"` o `"full"`) reduce los hilos a
   `battery_cpu_threads` o difiere la transcripción sin dejar de capturar; `cpu_affinity`
@@ -226,19 +229,36 @@ segmento de al menos `min_segment_s` (0,8 s) y compararlo con los perfiles regis
 
 - **Descarga explícita**: `uv run memorylog speakers download-model` (~26 MB, `wespeaker-resnet34-lm`
   por defecto en `models\speakers\`). Sin él, la transcripción funciona igual sin vectores.
-- **Etiquetado sin guardar WAVs**: el vector (~1 KB) se guarda en `audio_segments.embedding`, así
+- **Etiquetado sin guardar WAVs largos**: el vector (~1 KB) se guarda en `audio_segments.embedding`, así
   que puedes identificar o corregir voces a posteriori desde la interfaz web (**Día → Transcripción**,
   **Reuniones** o **Voces**), guardar ese vector como muestra de la persona y re-identificar el resto
-  del historial con `reidentify`.
-- **Voces sin perfil en llamadas**: en **Reuniones** y `get_meeting_transcript`, los tramos sin
-  identificar se agrupan como `Voz 1`, `Voz 2`… para poder etiquetar toda la intervención de golpe.
+  del historial con `reidentify`. Además, `clip_cache_hours` (48 h, tope `clip_cache_max_mb` = 50 MB)
+  conserva breves fragmentos reproducibles (**▶**) en `voice_clips\` que se purgan automáticamente.
+- **Voces sin perfil y conversaciones rápidas**: en **Reuniones** y `get_meeting_transcript`, los
+  tramos sin identificar se agrupan como `Voz 1`, `Voz 2`…, se dividen segmentos largos con cambio
+  de voz y se heredan intervenciones cortas entre el mismo interlocutor. Usa `speakers check`
+  (o el aviso de **Voces**) para detectar perfiles solapados y fusionarlos.
 
 ```powershell
 uv run memorylog speakers download-model          # descarga el modelo ONNX de voces (~26 MB)
 uv run memorylog speakers status                  # estado del modelo, perfiles y segmentos con vector
 uv run memorylog speakers list                    # lista los perfiles guardados
+uv run memorylog speakers check                   # detecta perfiles muy parecidos o duplicados
 uv run memorylog speakers enroll Carlos clip.wav  # registra o refuerza un perfil desde WAV (16-bit)
 uv run memorylog speakers reidentify [--all]      # re-identifica segmentos guardados
+```
+
+### Búsqueda semántica local (`[semantic]`)
+
+Además de la búsqueda exacta por palabras (FTS5), puedes activar vectores de texto locales
+(`Xenova/multilingual-e5-small` en ONNX, ~135 MB) para buscar por significado o sinónimos
+en transcripciones y notas de reuniones desde **Buscar**, la CLI o MCP (`mode="semantic"` / `"hybrid"`):
+
+```powershell
+uv run memorylog search download-model            # descarga el modelo ONNX multilingüe (~135 MB)
+uv run memorylog search index                     # indexa audios y notas de reuniones en SQLite (v8)
+uv run memorylog search status                    # estado del modelo e índice vectorial
+uv run memorylog search query "timeout conexión"  # prueba una consulta híbrida
 ```
 
 ### Texto de pantalla (OCR)
@@ -302,9 +322,10 @@ navegadores, borra `ui_secret` de la carpeta de datos y reinicia memorylog.
 - **Semana**: una fila por día en bloques de 5 minutos, coloreados por la aplicación
   dominante, con las reuniones marcadas y el tiempo activo de cada día. Al hacer clic en
   un día se abre su vista Día.
-- **Buscar**: en títulos, audio y texto de pantalla, con filtro por tipo, aplicación,
-  ordenación (`Recientes` / `Relevancia`), atajos de fecha, agrupación `×N` y paginación.
-  Cada resultado lleva a ese instante en la vista Día.
+- **Buscar**: en títulos, audio, reuniones y texto de pantalla, con modo (`Exacta (FTS)`,
+  `Semántica`, `Híbrida`), filtro por tipo, aplicación y **persona**, ordenación
+  (`Recientes` / `Relevancia`), atajos de fecha, agrupación `×N` y paginación.
+  Cada resultado lleva a ese instante en la vista Día o a la reunión correspondiente.
 - **Estado**: actividad del colector, reunión en curso, cola de audio y OCR, y desglose de
   uso de disco.
 - **Ajustes**: formulario con descripciones en español, selectores de modelos/idiomas

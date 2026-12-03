@@ -6,6 +6,7 @@ import logging
 from datetime import date
 from pathlib import Path
 
+from memorylog.audio.clips import purge_expired_clips
 from memorylog.logging_setup import describe_error
 from memorylog.timeutil import to_local
 
@@ -44,6 +45,11 @@ def purge_day_dirs(root: Path, days: int, now: int, suffixes: tuple[str, ...]) -
     """Delete files in YYYY-MM-DD folders under `root` that are older than `days`."""
     cutoff = now - days * 86_400_000
     return _purge_old_day_dirs(root, to_local(cutoff).date(), suffixes)
+
+
+def purge_voice_clips(clips_dir: Path, max_hours: int, now: int) -> int:
+    """Delete expired preview WAV clips from `clips_dir`."""
+    return purge_expired_clips(clips_dir, max_hours, now)
 
 
 def _purge_old_day_dirs(root: Path, cutoff_day: date, suffixes: tuple[str, ...]) -> int:

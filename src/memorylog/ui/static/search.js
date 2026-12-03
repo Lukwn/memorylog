@@ -1,11 +1,13 @@
 "use strict";
 
-const KIND_LABEL = { title: "Ventana", audio: "Audio", ocr: "Pantalla" };
+const KIND_LABEL = { title: "Ventana", audio: "Audio", ocr: "Pantalla", meeting: "Reunión" };
 const PAGE_SIZE = 50;
 const form = document.getElementById("search-form");
 const loadMoreBtn = document.getElementById("load-more");
 const listEl = document.getElementById("results");
 const countEl = document.getElementById("count");
+const semBarEl = document.getElementById("semantic-bar");
+const modeEl = document.getElementById("mode");
 
 const sState = {
   shown: 0,
@@ -26,13 +28,16 @@ function buildParams() {
   const q = document.getElementById("q").value.trim();
   const p = new URLSearchParams({
     q,
+    mode: modeEl ? modeEl.value : "keyword",
     kind: document.getElementById("kind").value,
     sort: document.getElementById("sort").value,
   });
   const app = document.getElementById("app").value.trim();
+  const speaker = document.getElementById("speaker").value.trim();
   const start = document.getElementById("start").value;
   const end = document.getElementById("end").value;
   if (app) p.set("app", app);
+  if (speaker) p.set("speaker", speaker);
   if (start) p.set("start", start);
   if (end) p.set("end", end);
   return p;
@@ -40,12 +45,17 @@ function buildParams() {
 
 function appendHits(hits) {
   for (const h of hits) {
-    const tab = h.kind === "audio" ? "audio" : "combined";
+    const href = h.kind === "meeting" && h.meeting_id
+      ? `/meetings?id=${encodeURIComponent(String(h.meeting_id))}`
+      : `/day?date=${encodeURIComponent(h.date)}&ts=${h.ts}&tab=${h.kind === "audio" ? "audio" : "combined"}`;
     const span = h.count > 1 && h.end_time && h.end_time !== h.time ? `${h.time}–${h.end_time}` : h.time;
-    const link = el("a", { href: `/day?date=${encodeURIComponent(h.date)}&ts=${h.ts}&tab=${tab}` }, `${h.date} ${span}`);
+    const link = el("a", { href }, `${h.date} ${span}`);
     const badge = h.count > 1 ? el("span", { class: "badge count", text: `×${h.count}` }) : null;
+    const scoreBadge = h.score != null
+      ? el("span", { class: "badge count", text: `${Math.round(h.score * 100)}%` })
+      : null;
     listEl.append(el("li", {},
-      el("div", { class: "meta" }, link, ` · ${KIND_LABEL[h.kind] || h.kind}${h.who ? " · " + h.who : ""}`, badge),
+      el("div", { class: "meta" }, link, ` · ${KIND_LABEL[h.kind] || h.kind}${h.who ? " · " + h.who : ""}`, badge, scoreBadge),
       el("div", {}, highlighted(h.snippet))));
   }
 }
@@ -66,8 +76,9 @@ async function fetchPage(append) {
   p.set("paged", "1");
   p.set("limit", String(PAGE_SIZE));
   const sort = p.get("sort") || "recent";
+  const mode = p.get("mode") || "keyword";
   if (append) {
-    if (sort === "recent" && sState.nextAfter) p.set("after", sState.nextAfter);
+    if (mode === "keyword" && sort === "recent" && sState.nextAfter) p.set("after", sState.nextAfter);
     else if (sState.nextOffset) p.set("offset", String(sState.nextOffset));
   }
   loadMoreBtn.disabled = true;
@@ -136,11 +147,90 @@ for (const id of ["start", "end"]) {
 
 loadMoreBtn.addEventListener("click", () => fetchPage(true));
 
+async function loadSpeakersFilter(selected) {
+  const sel = document.getElementById("speaker");
+  if (!sel) return;
+  try {
+    const { body } = await api("/api/speakers");
+    for (const sp of body.speakers || []) {
+      if (!sp.name) continue;
+      sel.append(el("option", { value: sp.name, text: sp.name }));
+    }
+    if (selected) sel.value = selected;
+  } catch {
+    // Best-effort: filter still works with "Todas las personas" and "Tú".
+  }
+}
+
+document.getElementById("speaker")?.addEventListener("change", () => {
+  if (document.getElementById("q").value.trim()) runSearch();
+});
+
+async function refreshSemanticBar() {
+  if (!semBarEl) return;
+  try {
+    const { body } = await api("/api/search/semantic-status", { background: true });
+    const mode = modeEl ? modeEl.value : "keyword";
+    const pendingAudio = Math.max(0, (body.total_audio || 0) - (body.indexed_audio || 0));
+    const pendingMeet = Math.max(0, (body.total_meetings || 0) - (body.indexed_meetings || 0));
+    const hasPending = pendingAudio + pendingMeet > 0;
+    if (!body.model_present && mode === "keyword") {
+      semBarEl.hidden = true;
+      return;
+    }
+    semBarEl.hidden = false;
+    semBarEl.replaceChildren();
+    if (!body.model_present) {
+      semBarEl.append(
+        el("span", { text: `Modelo semántico '${body.model}' no descargado: ` }),
+        el("code", { text: `uv run memorylog search download-model --model ${body.model}` }),
+      );
+      return;
+    }
+    const statusText = `Índice semántico (${body.model}): ${body.indexed_audio || 0}/${body.total_audio || 0} audios · ${body.indexed_meetings || 0}/${body.total_meetings || 0} reuniones`;
+    semBarEl.append(el("span", { text: statusText }));
+    if (hasPending) {
+      const idxBtn = el("button", {
+        type: "button",
+        class: "btn-subtle",
+        text: "Indexar pendientes",
+        onclick: async () => {
+          idxBtn.disabled = true;
+          idxBtn.textContent = "Indexando…";
+          try {
+            const { body: res } = await api("/api/search/reindex", { method: "POST", body: "{}" });
+            await refreshSemanticBar();
+            if (res.ok && document.getElementById("q").value.trim() && mode !== "keyword") {
+              runSearch();
+            }
+          } catch (e) {
+            idxBtn.textContent = e.message || "Error";
+            idxBtn.disabled = false;
+          }
+        },
+      });
+      semBarEl.append(" ", idxBtn);
+    }
+  } catch {
+    semBarEl.hidden = true;
+  }
+}
+
+modeEl?.addEventListener("change", () => {
+  refreshSemanticBar();
+  if (document.getElementById("q").value.trim()) runSearch();
+});
+
 const initial = new URLSearchParams(location.search);
+const initialSpeaker = initial.get("speaker") || "";
+if (modeEl && initial.get("mode")) modeEl.value = initial.get("mode");
+loadSpeakersFilter(initialSpeaker);
+refreshSemanticBar();
 if (initial.get("q")) {
   document.getElementById("q").value = initial.get("q");
   document.getElementById("kind").value = initial.get("kind") || "all";
   document.getElementById("app").value = initial.get("app") || "";
+  if (initialSpeaker) document.getElementById("speaker").value = initialSpeaker;
   document.getElementById("sort").value = initial.get("sort") || "recent";
   document.getElementById("start").value = initial.get("start") || "";
   document.getElementById("end").value = initial.get("end") || "";
