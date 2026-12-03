@@ -2,6 +2,7 @@ import logging
 import sqlite3
 
 import numpy as np
+import pytest
 from conftest import T0
 
 from memorylog.audio.hallucinations import keep_segment
@@ -66,8 +67,54 @@ def test_worker_drains_and_survives_errors(tmp_path):
         return fake_transcriber(samples)
 
     assert drain(spool, flaky) == 1
+    # A transient failure is retried instead of losing the chunk...
+    assert len(spool.pending_keys()) == 1
+    assert run_worker(spool, lambda: fake_transcriber, idle_exit_s=0, poll_s=0) == 1
+    assert spool.pending_keys() == []
+    assert not (tmp_path / ".attempts").exists()
+
+
+def test_worker_gives_up_on_a_chunk_after_max_attempts(tmp_path):
+    spool = Spool(tmp_path)
+    put_chunk(spool, T0)
+
+    def broken(samples):
+        raise RuntimeError("always")
+
+    for _ in range(3):
+        assert drain(spool, broken, max_attempts=3) == 0
     assert spool.pending_keys() == []  # the failing chunk got an empty result
-    assert run_worker(spool, lambda: fake_transcriber, idle_exit_s=0, poll_s=0) == 0
+    assert spool.read_result(spool.result_keys()[0]).segments == []
+
+
+def test_chunk_that_crashes_the_worker_is_quarantined(tmp_path):
+    """A native crash skips every `except`; the attempt file still counts it."""
+    spool = Spool(tmp_path)
+    key = put_chunk(spool, T0)
+    for _ in range(3):  # three workers died while transcribing this chunk
+        spool.begin_attempt(key)
+    calls = []
+
+    def transcriber(samples):
+        calls.append(1)
+        return fake_transcriber(samples)
+
+    assert drain(spool, transcriber, max_attempts=3) == 0
+    assert calls == []  # never handed to the model again
+    assert spool.pending_keys() == []
+
+
+def test_model_load_failure_is_reported(tmp_path):
+    from memorylog.audio.worker import ModelLoadError
+
+    spool = Spool(tmp_path)
+    put_chunk(spool, T0)
+
+    def factory():
+        raise OSError("cudnn64_9.dll not found")
+
+    with pytest.raises(ModelLoadError):
+        run_worker(spool, factory, idle_exit_s=0, poll_s=0)
 
 
 def test_ingest_inserts_filters_and_cleans(store, tmp_path):

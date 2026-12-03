@@ -143,6 +143,17 @@ MIGRATIONS: dict[int, str] = {
     CREATE INDEX IF NOT EXISTS ix_sem_ts ON semantic_embeddings (ts);
     CREATE INDEX IF NOT EXISTS ix_sem_kind_ts ON semantic_embeddings (kind, ts);
     """,
+    9: """
+    -- Foreign keys are enforced: without this index every session DELETE (purge)
+    -- scanned all screenshots.
+    CREATE INDEX IF NOT EXISTS ix_shots_session ON screenshots (window_session_id);
+    -- Meeting titles/notes become keyword-searchable (FTS kind 'meeting').
+    DELETE FROM search_fts WHERE kind = 'meeting';
+    INSERT INTO search_fts (kind, ref_id, ts, text)
+        SELECT 'meeting', id, start_ts, trim(coalesce(title, '') || char(10) || coalesce(notes, ''))
+        FROM meetings
+        WHERE coalesce(title, '') <> '' OR coalesce(notes, '') <> '';
+    """,
 }
 
 OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
@@ -253,7 +264,14 @@ def migrate(conn: sqlite3.Connection) -> int:
         elif version == 8:
             _migrate_v8(conn)
         else:
-            conn.executescript(
-                "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"
-            )
+            try:
+                conn.executescript(
+                    "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"
+                )
+            except sqlite3.Error:
+                # executescript leaves a failed script's transaction open: undo it so the
+                # DB stays at the previous version instead of half-migrated.
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
     return conn.execute("PRAGMA user_version").fetchone()[0]

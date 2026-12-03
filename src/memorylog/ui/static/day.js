@@ -172,7 +172,16 @@ function shiftDate(days) {
 
 async function load(background = false) {
   dateInput.value = state.date;
-  const { body } = await api(`/api/day?date=${state.date}`, { background });
+  if (!background) setLoadStatus("Cargando…");
+  let body;
+  try {
+    ({ body } = await api(`/api/day?date=${state.date}`, { background }));
+  } catch (e) {
+    // A failed background refresh keeps the current view; a user-driven load says why.
+    if (!background || !state.data) setLoadStatus(`No se pudo cargar el día: ${e.message}`, true);
+    return;
+  }
+  setLoadStatus("");
   state.data = body;
   state.derived = derive(body);
   if (!state.view) {
@@ -677,6 +686,12 @@ function renderQuickExclusions(session) {
   function makeBtn(label, mode) {
     const btn = el("button", { type: "button", class: "btn-subtle", text: label });
     btn.addEventListener("click", async () => {
+      const question =
+        mode === "full"
+          ? `¿Excluir «${prettyApp(proc)}» por completo? A partir de ahora no se guardará ` +
+            "su título, ni capturas, ni su audio. Se puede deshacer en Configuración."
+          : `¿Dejar de hacer capturas de «${prettyApp(proc)}»? Se puede deshacer en Configuración.`;
+      if (!window.confirm(question)) return;
       btn.disabled = true;
       feedback.textContent = "Guardando…";
       feedback.className = "action-feedback muted";
@@ -778,8 +793,15 @@ async function showDetail(ts, shotId = null) {
   saveUrl();
   updateCursorLine();
   const query = shotId ? `/api/detail?ts=${targetTs}&shot_id=${shotId}` : `/api/detail?ts=${targetTs}`;
-  const { body } = await api(query);
+  let body;
+  try {
+    ({ body } = await api(query));
+  } catch (e) {
+    setLoadStatus(`No se pudo cargar el detalle: ${e.message}`, true);
+    return;
+  }
   if (state.cursor !== targetTs) return;
+  setLoadStatus("");
   if (body.ts && body.ts !== state.cursor) {
     state.cursor = body.ts;
     saveUrl();

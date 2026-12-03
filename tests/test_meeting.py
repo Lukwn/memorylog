@@ -134,7 +134,9 @@ def test_run_capture_opens_mic_only_while_allowed(tmp_path):
     mic = AudioPipeline("mic", AudioConfig(), spool, None, lambda: meeting["on"])
     stop = threading.Event()
     t = threading.Thread(
-        target=run_capture, args=([system, mic], stop, lambda: FakeHost(sources), False)
+        target=run_capture,
+        args=([system, mic], stop, lambda: FakeHost(sources), False),
+        daemon=True,
     )
     t.start()
     time.sleep(0.4)

@@ -13,25 +13,15 @@ from pydantic import ValidationError
 
 from memorylog.collector.daemon import Collector
 from memorylog.collector.resources import format_usage_menu, format_usage_short
-from memorylog.config import Settings, load_settings
+from memorylog.config import Settings, load_settings, summarise_config_error
 from memorylog.db.store import Store
+from memorylog.health import mark_stopped, write_status
 from memorylog.logging_setup import describe_error
 
 log = logging.getLogger(__name__)
 
 CONFIG_CHECK_S = 10.0
 USAGE_CHECK_S = 5.0
-
-
-def summarise_config_error(exc: Exception) -> str:
-    """Short Spanish description for the tray (never logged: it may quote values)."""
-    if isinstance(exc, ValidationError):
-        err = exc.errors()[0]
-        where = ".".join(str(p) for p in err.get("loc", ()))
-        return f"{where}: {err.get('msg', 'valor no válido')}"
-    if isinstance(exc, tomllib.TOMLDecodeError):
-        return "sintaxis TOML no válida"
-    return type(exc).__name__
 
 
 def format_pause_message(seconds: float | None) -> str:
@@ -74,6 +64,9 @@ class DaemonApp:
         self._stop = threading.Event()
         self._watcher: threading.Thread | None = None
         self._config_mtime = self._mtime()
+        self._started_at = time.time()
+        self._stopped = False
+        self._ocr_broken_notified = False
 
     # -- helpers used by the tray (always target the current collector) -----
 
@@ -156,9 +149,46 @@ class DaemonApp:
             self._start_hotkey()
         self.sample_usage()
         self._tick_ui(force=True)
+        self.write_health()
         if watch_config:
             self._watcher = threading.Thread(target=self._watch, name="config-watch", daemon=True)
             self._watcher.start()
+
+    def health_snapshot(self) -> dict:
+        """States and counters only (see memorylog.health)."""
+        collector = self.collector
+        ocr = getattr(collector, "ocr", None) if collector is not None else None
+        audio = getattr(collector, "audio", None) if collector is not None else None
+        audio_health = None
+        if audio is not None and hasattr(audio, "health"):
+            try:
+                audio_health = audio.health()
+            except Exception as exc:
+                log.debug("audio health failed: %s", describe_error(exc))
+        return {
+            "started_at": self._started_at,
+            "paused": self.is_paused(),
+            "ocr": {
+                "enabled": bool(self.settings.ocr.enabled),
+                "running": ocr is not None,
+                "broken": bool(getattr(ocr, "broken", False)),
+            },
+            "audio": audio_health,
+        }
+
+    def write_health(self) -> None:
+        try:
+            snap = self.health_snapshot()
+            write_status(self.settings.paths.root, snap)
+        except Exception as exc:
+            log.debug("could not write status.json: %s", describe_error(exc))
+            return
+        if snap["ocr"]["broken"] and not self._ocr_broken_notified:
+            self._ocr_broken_notified = True
+            self.tray.notify(
+                "El OCR se ha detenido: no hay motor de OCR disponible. "
+                "Revisa `memorylog ocr status`."
+            )
 
     def _tick_ui(self, force: bool = False) -> None:
         if self._ui is None:
@@ -169,18 +199,32 @@ class DaemonApp:
             log.warning("ui supervisor error: %s", describe_error(exc))
 
     def stop(self) -> None:
+        """Idempotent: may run from the session-end handler and again on exit."""
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
         self._stop.set()
+        with self._lock:
+            # Capture first: flushing sessions/meetings and the final export matter more
+            # than the UI when Windows only grants a few seconds at log-off.
+            if self.hotkey is not None:
+                try:
+                    self.hotkey.stop()
+                except Exception as exc:
+                    log.warning("hotkey stop failed: %s", describe_error(exc))
+            if self.collector is not None:
+                try:
+                    self.collector.stop()
+                except Exception as exc:
+                    log.error("collector stop failed: %s", describe_error(exc))
+            self.store.close()
+        mark_stopped(self.settings.paths.root)
         if self._ui is not None:
             try:
                 self._ui.shutdown(self.settings)
             except Exception as exc:
                 log.warning("could not stop the ui: %s", describe_error(exc))
-        with self._lock:
-            if self.hotkey is not None:
-                self.hotkey.stop()
-            if self.collector is not None:
-                self.collector.stop()
-            self.store.close()
 
     def _watch(self) -> None:
         interval = USAGE_CHECK_S if self._resource_sampler is not None else CONFIG_CHECK_S
@@ -192,6 +236,7 @@ class DaemonApp:
                 except Exception as exc:
                     log.debug("resource watcher error: %s", describe_error(exc))
             self._tick_ui()
+            self.write_health()
             now = time.monotonic()
             if self._resource_sampler is None or now - last_config >= CONFIG_CHECK_S - 0.05:
                 last_config = now
@@ -206,10 +251,22 @@ class DaemonApp:
         if mtime == self._config_mtime:
             return False
         self._config_mtime = mtime
+        if mtime[1] == 0:
+            # Missing or empty (e.g. an editor truncating before writing): loading it would
+            # apply the defaults and silently drop the user's exclusions. Keep the current
+            # settings; the next real save changes the marker again and reloads.
+            log.warning("config reload skipped: file missing or empty")
+            self.tray.notify(
+                "config.toml no existe o está vacío. Se mantiene la configuración anterior."
+            )
+            return False
         return self.reload()
 
     def reload(self) -> bool:
         try:
+            if self.config_path.stat().st_size == 0:
+                log.warning("config reload rejected: file empty")
+                return False
             new = load_settings(self.config_path, create=False)
         except (ValidationError, tomllib.TOMLDecodeError, OSError) as exc:
             log.warning("config reload rejected: %s", type(exc).__name__)

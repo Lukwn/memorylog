@@ -91,15 +91,25 @@ def download_semantic_model(models_root: Path, model_name: str = DEFAULT_SEMANTI
     if spec is None:
         supported = ", ".join(SEMANTIC_MODELS)
         raise ValueError(f"Modelo semántico desconocido '{model_name}'. Disponibles: {supported}.")
+    os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
     from huggingface_hub import hf_hub_download
 
     dest_dir = semantic_model_dir(models_root, model_name)
     dest_dir.mkdir(parents=True, exist_ok=True)
     repo = str(spec["repo"])
-    onnx_src = Path(hf_hub_download(repo_id=repo, filename=str(spec["onnx"])))
-    tok_src = Path(hf_hub_download(repo_id=repo, filename=str(spec["tokenizer"])))
-    shutil.copy2(onnx_src, dest_dir / "model_quantized.onnx")
-    shutil.copy2(tok_src, dest_dir / "tokenizer.json")
+    # Download into data_dir (not the global HF cache) so purging data_dir removes it.
+    staging = dest_dir / ".download"
+    try:
+        onnx_src = Path(
+            hf_hub_download(repo_id=repo, filename=str(spec["onnx"]), local_dir=str(staging))
+        )
+        tok_src = Path(
+            hf_hub_download(repo_id=repo, filename=str(spec["tokenizer"]), local_dir=str(staging))
+        )
+        shutil.copy2(onnx_src, dest_dir / "model_quantized.onnx")
+        shutil.copy2(tok_src, dest_dir / "tokenizer.json")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     return dest_dir
 
 
@@ -316,24 +326,24 @@ def index_semantic_db(
             (embedder.model_name, _MIN_AUDIO_CHARS),
         ).fetchall()
         audio_rows = [r for r in raw_audio_rows if _is_indexable_audio(r["transcript"])]
-        if max_items is not None and max_items > 0:
-            audio_rows = audio_rows[: int(max_items)]
 
-        rem = None if max_items is None else max(0, int(max_items) - len(audio_rows))
-        meet_rows: list[sqlite3.Row] = []
-        if rem is None or rem > 0:
-            m_lim = f" LIMIT {rem}" if rem is not None else ""
-            meet_rows = conn.execute(
-                "SELECT m.id, m.start_ts, m.app, m.service, m.title, m.notes"
-                " FROM meetings m"
-                " LEFT JOIN semantic_embeddings se"
-                " ON se.kind = 'meeting' AND se.ref_id = m.id AND se.model = ?"
-                " WHERE se.ref_id IS NULL"
-                " AND (LENGTH(TRIM(COALESCE(m.title, ''))) > 0"
-                " OR LENGTH(TRIM(COALESCE(m.notes, ''))) > 0)"
-                " ORDER BY m.start_ts DESC" + m_lim,
-                (embedder.model_name,),
-            ).fetchall()
+        # Meetings first: they are few and user-written (titles/notes edited from the
+        # UI or by an LLM), so a bounded run never starves them behind an audio backlog.
+        limit = int(max_items) if max_items is not None and max_items > 0 else None
+        m_lim = f" LIMIT {limit}" if limit is not None else ""
+        meet_rows: list[sqlite3.Row] = conn.execute(
+            "SELECT m.id, m.start_ts, m.app, m.service, m.title, m.notes"
+            " FROM meetings m"
+            " LEFT JOIN semantic_embeddings se"
+            " ON se.kind = 'meeting' AND se.ref_id = m.id AND se.model = ?"
+            " WHERE se.ref_id IS NULL"
+            " AND (LENGTH(TRIM(COALESCE(m.title, ''))) > 0"
+            " OR LENGTH(TRIM(COALESCE(m.notes, ''))) > 0)"
+            " ORDER BY m.start_ts DESC" + m_lim,
+            (embedder.model_name,),
+        ).fetchall()
+        if limit is not None:
+            audio_rows = audio_rows[: max(0, limit - len(meet_rows))]
 
         n_audio = 0
         for i in range(0, len(audio_rows), batch_size):

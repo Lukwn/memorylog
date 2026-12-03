@@ -158,3 +158,136 @@ def test_winrt_and_onnxruntime_coexist():
 
     available_languages()
     assert "CPUExecutionProvider" in ort.get_available_providers()
+
+
+def test_meeting_edit_reindexes_fts_and_invalidates_vector(tmp_path):
+    from memorylog.db.queries import Reader, update_meeting_meta
+
+    cfg = Settings(storage=StorageConfig(data_dir=tmp_path))
+    cfg.paths.ensure()
+    store = Store(cfg.paths.db)
+    mid = store.open_meeting(T0, "teams.exe", service="Teams")
+    store.touch_meeting(mid, T0 + 10 * MIN, closed=True)
+    store.close()
+
+    update_meeting_meta(cfg.paths.db, mid, "Revisión de latencia", "Hablamos del timeout")
+    emb = FakeTextEmbedder()
+    assert index_semantic_db(cfg.paths.db, emb)["meeting"] == 1
+
+    r = Reader(cfg.paths.db)
+    try:
+        hits = r.search('"latencia"', None, None, 10, kinds=("meeting",))
+        assert [h.meeting.id for h in hits] == [mid]
+        assert r.search('"latencia"', None, None, 10, app="teams")[0].kind == "meeting"
+    finally:
+        r.close()
+
+    # Editing the notes replaces the FTS row and drops the stale vector...
+    update_meeting_meta(cfg.paths.db, mid, "Objetivos del sprint", None)
+    r = Reader(cfg.paths.db)
+    try:
+        assert r.search('"latencia"', None, None, 10) == []
+        assert len(r.search('"sprint"', None, None, 10)) == 1
+    finally:
+        r.close()
+    assert semantic_stats(cfg.paths.db, emb.model_name)["indexed_meetings"] == 0
+    # ...so the next incremental run embeds the new text (meetings come first).
+    assert index_semantic_db(cfg.paths.db, emb, max_items=1) == {
+        "audio": 0,
+        "meeting": 1,
+        "total": 1,
+    }
+
+
+def test_mcp_search_meeting_kind_and_invalid_dates(tmp_path):
+    from memorylog.db.queries import update_meeting_meta
+
+    cfg = Settings(storage=StorageConfig(data_dir=tmp_path))
+    cfg.paths.ensure()
+    store = Store(cfg.paths.db)
+    mid = store.open_meeting(T0, "teams.exe", service="Teams")
+    store.touch_meeting(mid, T0 + 10 * MIN, closed=True)
+    store.close()
+    update_meeting_meta(cfg.paths.db, mid, "Planificación semanal", None)
+    tools = Tools(db_path=cfg.paths.db, cfg=TimelineConfig(min_block_s=0))
+
+    out = tools.search("planificación", kind="meeting")
+    assert "📞" in out and "Teams" in out
+    assert "Tipo no válido" in tools.search("x", kind="nope")
+    from memorylog.timeutil import InvalidTimeError
+
+    try:
+        tools.search("x", start="ayer")
+    except InvalidTimeError as exc:
+        assert "Fecha u hora no válida" in str(exc)
+    else:
+        raise AssertionError("expected InvalidTimeError")
+
+
+def test_semantic_pagination_hint_keeps_filters(tmp_path):
+    cfg = Settings(storage=StorageConfig(data_dir=tmp_path))
+    cfg.paths.ensure()
+    store = Store(cfg.paths.db)
+    segs = [
+        (T0 + i * 60_000, T0 + i * 60_000 + 5000, f"error de red número {i} en el servidor", 0.9)
+        for i in range(30)
+    ]
+    store.add_audio_segments("c1", "system", "discord.exe", "es", segs)
+    store.close()
+    emb = FakeTextEmbedder()
+    index_semantic_db(cfg.paths.db, emb)
+    tools = Tools(
+        db_path=cfg.paths.db,
+        cfg=TimelineConfig(min_block_s=0, max_output_chars=1000),
+        semantic_embedder=emb,
+    )
+    out = tools.search(
+        "latencia de red", mode="semantic", app="discord.exe", start="2026-09-01", kind="audio"
+    )
+    tail = out.splitlines()[-1]
+    assert tail.startswith("Hay más resultados")
+    for part in ("app='discord.exe'", "start='2026-09-01'", "kind='audio'", "mode='semantic'"):
+        assert part in tail
+    after = tail.split("after='")[1].split("'")[0]
+    page2 = tools.search(
+        "latencia de red",
+        mode="semantic",
+        app="discord.exe",
+        start="2026-09-01",
+        kind="audio",
+        after=after,
+    )
+    first_lines = set(out.splitlines()[1:-1])
+    assert not first_lines & set(page2.splitlines()[1:])  # no repeats, nothing skipped
+
+
+def test_daemon_background_semantic_index_tick(tmp_path, monkeypatch):
+    from conftest import FakeGrabber, FakeProbe
+
+    from memorylog import search_semantic
+    from memorylog.collector.daemon import Collector
+
+    cfg = Settings(storage=StorageConfig(data_dir=tmp_path), semantic={"auto_index_min": 30})
+    cfg.paths.ensure()
+    store = Store(cfg.paths.db)
+    store.add_audio_segments(
+        "c1",
+        "system",
+        "discord.exe",
+        "es",
+        [(T0, T0 + 5000, "hoy tenemos una latencia de red muy alta", 0.9)],
+    )
+    monkeypatch.setattr(search_semantic, "is_semantic_model_present", lambda *a: True)
+    monkeypatch.setattr(search_semantic, "OnnxTextEmbedder", lambda *a, **k: FakeTextEmbedder())
+    monkeypatch.setattr(
+        "memorylog.audio.power.get_power_status",
+        lambda: type("P", (), {"on_ac": True})(),
+    )
+    c = Collector(cfg, store, FakeProbe(), lambda: FakeGrabber(), clock=lambda: T0)
+    assert c.semantic_index_tick(T0) is True
+    c._semantic_thread.join(10)
+    assert semantic_stats(cfg.paths.db, "multilingual-e5-small")["indexed_audio"] == 1
+    assert c.semantic_index_tick(T0 + 60_000) is False  # not due yet
+    assert c.semantic_index_tick(T0 + 31 * 60_000) is True
+    c._semantic_thread.join(10)
+    store.close()

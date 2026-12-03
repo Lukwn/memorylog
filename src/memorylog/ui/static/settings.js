@@ -126,4 +126,7 @@ document.getElementById("save").addEventListener("click", () => save().catch((e)
   result.textContent = e.message;
   result.className = "fail";
 }));
-loadSettings();
+setLoadStatus("Cargando configuración…");
+loadSettings()
+  .then(() => setLoadStatus(""))
+  .catch((e) => setLoadStatus(`No se pudo cargar la configuración: ${e.message}`, true));

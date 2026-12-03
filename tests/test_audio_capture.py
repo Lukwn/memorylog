@@ -266,7 +266,9 @@ class SleepySource(FakeSource):
 
 def run_briefly(pipelines, host_factory, seconds=0.5):
     stop = threading.Event()
-    t = threading.Thread(target=run_capture, args=(pipelines, stop, host_factory, False))
+    t = threading.Thread(
+        target=run_capture, args=(pipelines, stop, host_factory, False), daemon=True
+    )
     t.start()
     time.sleep(seconds)
     stop.set()
@@ -309,7 +311,7 @@ def test_run_capture_releases_devices_while_paused(tmp_path):
     ]
     host = CountingHost(sources)
     stop = threading.Event()
-    t = threading.Thread(target=run_capture, args=(pipes, stop, lambda: host, False))
+    t = threading.Thread(target=run_capture, args=(pipes, stop, lambda: host, False), daemon=True)
     t.start()
     time.sleep(0.3)
     assert sorted(opened) == ["mic", "system"] and all(p.opened for p in pipes)
@@ -351,7 +353,7 @@ def test_stale_device_list_is_refreshed_after_change_while_released(tmp_path):
         "mic", AudioConfig(), spool, None, lambda: allowed["v"], device_id=lambda k: device["id"]
     )
     stop = threading.Event()
-    t = threading.Thread(target=run_capture, args=([mic], stop, factory, False))
+    t = threading.Thread(target=run_capture, args=([mic], stop, factory, False), daemon=True)
     t.start()
     time.sleep(0.3)
     device["id"] = "room-speakerphone"  # devices change while the mic is released
@@ -390,7 +392,7 @@ def test_device_switched_while_released_is_not_recorded_from_the_old_one(tmp_pat
         "system", AudioConfig(), spool, None, lambda: allowed["v"], device_id=lambda k: device["id"]
     )
     stop = threading.Event()
-    t = threading.Thread(target=run_capture, args=([system], stop, factory, False))
+    t = threading.Thread(target=run_capture, args=([system], stop, factory, False), daemon=True)
     t.start()
     time.sleep(0.3)
     allowed["v"] = False  # locked: released
@@ -422,7 +424,9 @@ def test_unavailable_device_does_not_churn_the_host(tmp_path):
     system = AudioPipeline("system", AudioConfig(), spool, None, lambda: True)
     mic = AudioPipeline("mic", AudioConfig(), spool, None, lambda: True)
     stop = threading.Event()
-    t = threading.Thread(target=run_capture, args=([system, mic], stop, factory, False))
+    t = threading.Thread(
+        target=run_capture, args=([system, mic], stop, factory, False), daemon=True
+    )
     t.start()
     time.sleep(8)  # mic fails at 0, 1, 3, 7 s (backoff): one refresh, then 60 s cool-down
     assert len(hosts) == 2

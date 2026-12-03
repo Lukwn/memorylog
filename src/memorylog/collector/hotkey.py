@@ -12,6 +12,8 @@ import threading
 from collections.abc import Callable
 from ctypes import wintypes
 
+from memorylog.logging_setup import describe_error
+
 log = logging.getLogger(__name__)
 
 MOD_ALT = 0x0001
@@ -98,8 +100,8 @@ class HotkeyListener(threading.Thread):
                 if msg.message == WM_HOTKEY:
                     try:
                         self._on_press()
-                    except Exception:
-                        log.exception("hotkey callback failed")
+                    except Exception as exc:
+                        log.warning("hotkey callback failed: %s", describe_error(exc))
         finally:
             user32.UnregisterHotKey(None, 1)
 

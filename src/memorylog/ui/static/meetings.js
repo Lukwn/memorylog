@@ -107,6 +107,7 @@ function closeLightbox() {
 }
 
 function renderDetail(detail) {
+  const previous = mState.detail;
   mState.detail = detail;
   const m = detail.meeting;
   detailEl.hidden = false;
@@ -117,11 +118,23 @@ function renderDetail(detail) {
   document.getElementById("md-day-link").setAttribute(
     "href", `/day?date=${encodeURIComponent(m.date)}&ts=${m.start}&tab=audio`
   );
-  document.getElementById("md-title").value = m.title || "";
-  document.getElementById("md-notes").value = m.notes || "";
+  const titleInput = document.getElementById("md-title");
+  const notesInput = document.getElementById("md-notes");
   const statusEl = document.getElementById("md-save-status");
-  statusEl.textContent = "";
-  statusEl.className = "";
+  // Re-rendering the same meeting (e.g. after labelling a voice) must not discard
+  // unsaved edits: compare the inputs with what was last loaded/saved.
+  const prev = previous && previous.meeting.id === m.id ? previous.meeting : null;
+  const dirty =
+    prev && (titleInput.value !== (prev.title || "") || notesInput.value !== (prev.notes || ""));
+  if (dirty) {
+    statusEl.textContent = "Cambios sin guardar.";
+    statusEl.className = "muted";
+  } else {
+    titleInput.value = m.title || "";
+    notesInput.value = m.notes || "";
+    statusEl.textContent = "";
+    statusEl.className = "";
+  }
 
   const shotsWrap = document.getElementById("md-shots-wrap");
   const shotsBox = document.getElementById("md-shots");

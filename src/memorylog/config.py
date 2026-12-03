@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -190,6 +191,9 @@ class SemanticConfig(_Section):
     enabled: bool = True
     model: Literal["multilingual-e5-small", "multilingual-minilm"] = "multilingual-e5-small"
     min_score: float = Field(0.35, ge=0.05, le=0.95)
+    # The daemon embeds new audio/meeting notes in the background every N minutes
+    # (0 = only on demand with `memorylog search index` or the UI button).
+    auto_index_min: int = Field(30, ge=0, le=1440)
 
 
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
@@ -365,6 +369,7 @@ clip_max_s = 5.0                      # duración máxima de cada clip de vista 
 enabled = true                        # búsqueda por significado usando vectores locales (ONNX)
 model = "multilingual-e5-small"       # descárgalo con `memorylog search download-model`
 min_score = 0.35                      # similitud coseno mínima (0.05-0.95) por resultado
+auto_index_min = 30                   # indexa lo nuevo en segundo plano cada N min (0 = no)
 
 [ocr]
 enabled = true             # texto de las capturas nuevas (OCR de Windows, local)
@@ -401,3 +406,14 @@ def load_settings(path: Path | None = None, *, create: bool = True) -> Settings:
         model_config = SettingsConfigDict(extra="forbid", toml_file=path)
 
     return _FileSettings()
+
+
+def summarise_config_error(exc: Exception) -> str:
+    """Short Spanish description for the tray (never logged: it may quote values)."""
+    if isinstance(exc, ValidationError):
+        err = exc.errors()[0]
+        where = ".".join(str(p) for p in err.get("loc", ()))
+        return f"{where}: {err.get('msg', 'valor no válido')}"
+    if isinstance(exc, tomllib.TOMLDecodeError):
+        return "sintaxis TOML no válida"
+    return type(exc).__name__

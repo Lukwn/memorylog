@@ -2,7 +2,7 @@
 {% block title %}Buscar{% endblock %}
 {% block content %}
 <form id="search-form" class="search-form">
-  <input id="q" type="search" placeholder="Palabras o significado a buscar…" required autofocus>
+  <input id="q" type="search" placeholder="Palabras o significado a buscar…" aria-label="Buscar" required autofocus>
   <select id="mode" aria-label="Modo de búsqueda">
     <option value="keyword">Exacta (FTS)</option>
     <option value="semantic">Semántica</option>
@@ -13,6 +13,7 @@
     <option value="title">Títulos de ventana</option>
     <option value="audio">Audio</option>
     <option value="ocr">Texto en pantalla</option>
+    <option value="meeting">Reuniones (título y notas)</option>
   </select>
   <input id="app" type="text" placeholder="App (ej. teams, code)" aria-label="Filtrar por aplicación">
   <select id="speaker" aria-label="Filtrar por persona">

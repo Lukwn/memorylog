@@ -1,4 +1,5 @@
-"""Write API. Only the collector daemon uses this module."""
+"""Write API: the collector daemon is the writer of events; the CLI opens a Store only
+for explicit maintenance commands (purge, speakers enroll, search index)."""
 
 from __future__ import annotations
 
@@ -6,6 +7,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass
+from datetime import date, timedelta
 from pathlib import Path
 
 from memorylog.db.schema import connect, migrate
@@ -31,6 +33,7 @@ class PurgeSummary:
     fts_rows: int = 0
     files_removed: int = 0
     dry_run: bool = True
+    days: tuple[date, ...] = ()  # local days touched (for refreshing Markdown exports)
 
     @property
     def total_rows(self) -> int:
@@ -40,6 +43,20 @@ class PurgeSummary:
 def _chunks(items: list, size: int = _SQL_CHUNK):
     for i in range(0, len(items), size):
         yield items[i : i + size]
+
+
+def _local_days(start_ts: int | None, end_ts: int | None) -> list[date]:
+    """Local calendar days covered by [start_ts, end_ts] (capped at 62 days)."""
+    if start_ts is None:
+        return []
+    first = to_local(start_ts).date()
+    last = to_local(end_ts if end_ts is not None and end_ts >= start_ts else start_ts).date()
+    out: list[date] = []
+    day = first
+    while day <= last and len(out) < 62:
+        out.append(day)
+        day += timedelta(days=1)
+    return out
 
 
 def _matches_process(candidate: str | None, proc_low: str) -> bool:
@@ -97,7 +114,10 @@ class Store:
     def close_session(self, session_id: int, end_ts: int) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE window_sessions SET end_ts = MAX(start_ts, ?), closed = 1 WHERE id = ?",
+                # closed = 0: a retry after a failed open_session must not stretch a
+                # session that was already closed.
+                "UPDATE window_sessions SET end_ts = MAX(start_ts, ?), closed = 1"
+                " WHERE id = ? AND closed = 0",
                 (end_ts, session_id),
             )
 
@@ -384,10 +404,12 @@ class Store:
             # 1. Window sessions
             w_sql, w_params = _time_where("start_ts", "end_ts")
             sess_rows = self._conn.execute(
-                f"SELECT id, process_name, window_title FROM window_sessions WHERE {w_sql}",
+                "SELECT id, start_ts, end_ts, process_name, window_title"
+                f" FROM window_sessions WHERE {w_sql}",
                 w_params,
             ).fetchall()
             session_ids: list[int] = []
+            touched: set[date] = set()
             for r in sess_rows:
                 if proc_low and not _matches_process(r["process_name"], proc_low):
                     continue
@@ -396,6 +418,7 @@ class Store:
                 ):
                     continue
                 session_ids.append(r["id"])
+                touched.update(_local_days(r["start_ts"], r["end_ts"]))
             session_id_set = set(session_ids)
 
             # 2. Screenshots (including any screenshot linked to a matched session)
@@ -409,7 +432,7 @@ class Store:
                 s_params.append(end_ms)
             s_where = " AND ".join(s_clauses) if s_clauses else "1=1"
             shot_rows = self._conn.execute(
-                "SELECT s.id, s.file_path, s.window_session_id, s.ocr_text,"
+                "SELECT s.id, s.ts, s.file_path, s.window_session_id, s.ocr_text,"
                 " w.process_name, w.window_title"
                 " FROM screenshots s"
                 " LEFT JOIN window_sessions w ON w.id = s.window_session_id"
@@ -428,6 +451,7 @@ class Store:
                     ):
                         continue
                 shot_ids.append(r["id"])
+                touched.update(_local_days(r["ts"], r["ts"]))
                 if r["file_path"]:
                     shot_paths.append(r["file_path"])
 
@@ -453,6 +477,7 @@ class Store:
                 if rx and not rx.search(r["transcript"] or ""):
                     continue
                 audio_ids.append(r["id"])
+                touched.update(_local_days(r["start_ts"], r["start_ts"]))
                 if r["fts_rowid"] is not None:
                     audio_fts_rowids.append(r["fts_rowid"])
                 else:
@@ -462,7 +487,9 @@ class Store:
             # 4. Meetings
             m_sql, m_params = _time_where("start_ts", "end_ts")
             meet_rows = self._conn.execute(
-                f"SELECT id, app, service, title, notes FROM meetings WHERE {m_sql}", m_params
+                "SELECT id, start_ts, end_ts, app, service, title, notes"
+                f" FROM meetings WHERE {m_sql}",
+                m_params,
             ).fetchall()
             meeting_ids: list[int] = []
             for r in meet_rows:
@@ -475,6 +502,7 @@ class Store:
                 ):
                     continue
                 meeting_ids.append(r["id"])
+                touched.update(_local_days(r["start_ts"], r["end_ts"]))
 
             # 5. Count matching FTS rows
             fts_count = 0
@@ -499,6 +527,12 @@ class Store:
                 ph = ",".join("?" * len(batch))
                 fts_count += self._conn.execute(
                     f"SELECT count(*) FROM search_fts WHERE kind = 'audio' AND ref_id IN ({ph})",
+                    batch,
+                ).fetchone()[0]
+            for batch in _chunks(meeting_ids):
+                ph = ",".join("?" * len(batch))
+                fts_count += self._conn.execute(
+                    f"SELECT count(*) FROM search_fts WHERE kind = 'meeting' AND ref_id IN ({ph})",
                     batch,
                 ).fetchone()[0]
 
@@ -534,6 +568,7 @@ class Store:
                     fts_rows=fts_count,
                     files_removed=len(files_to_remove),
                     dry_run=True,
+                    days=tuple(sorted(touched)),
                 )
 
             with self._conn:
@@ -591,6 +626,10 @@ class Store:
                 for batch in _chunks(meeting_ids):
                     ph = ",".join("?" * len(batch))
                     self._conn.execute(
+                        f"DELETE FROM search_fts WHERE kind = 'meeting' AND ref_id IN ({ph})",
+                        batch,
+                    )
+                    self._conn.execute(
                         f"DELETE FROM semantic_embeddings"
                         f" WHERE kind = 'meeting' AND ref_id IN ({ph})",
                         batch,
@@ -613,4 +652,5 @@ class Store:
                 fts_rows=fts_count,
                 files_removed=removed_files,
                 dry_run=False,
+                days=tuple(sorted(touched)),
             )

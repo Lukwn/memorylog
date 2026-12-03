@@ -38,6 +38,10 @@ _MAINTENANCE_TICK_S = 60
 _OCR_TICK_S = 5
 _SCREENSHOT_TICK_S = 0.5
 _SETTLE_MS = 1500  # wait after a window change before capturing it
+_FIRST_MAINTENANCE_DELAY_MS = 15 * 60_000
+_FIRST_SEMANTIC_DELAY_MS = 5 * 60_000
+_SEMANTIC_BATCH = 400  # items embedded per background run
+_THREAD_PRIORITY_BELOW_NORMAL = -1
 
 
 class Collector:
@@ -93,6 +97,8 @@ class Collector:
         self._ocr_thread: threading.Thread | None = None
         self._ocr_stop = threading.Event()
         self._last_retention = 0
+        self._last_semantic = 0
+        self._semantic_thread: threading.Thread | None = None
         self._last_export = 0
         self._last_export_day: date | None = None
         self._last_state: str | None = None
@@ -289,9 +295,12 @@ class Collector:
                 self._last_state = activity.state
             self._note_window_change(activity, fg, now)
             locked = self._last_state == "locked"
-        if self.meetings is not None and not self._paused and not locked:
-            self.meetings.update(now)
-        self._record_meeting(now)
+            # Under the lock: apply_settings may swap self.meetings and also calls
+            # _record_meeting; racing it could open the same meeting twice.
+            meetings = self.meetings
+            if meetings is not None and not self._paused and not locked:
+                meetings.update(now)
+            self._record_meeting(now)
 
     def _set_meeting_active(self, active: bool) -> None:
         if active == self._meeting_active:
@@ -382,8 +391,10 @@ class Collector:
         try:
             windows = visible_fn()
         except Exception as exc:
+            # Fail closed: without the window list we cannot tell whether an excluded
+            # window is on screen, so no monitor may be captured this time.
             log.warning("visible_windows failed: %s", describe_error(exc))
-            return set()
+            return set(range(1, len(rects) + 1))
         blocked: set[int] = set()
         for w in windows:
             if self.matcher.is_excluded(w.process_name, w.title) or self.matcher.is_screen_excluded(
@@ -467,18 +478,29 @@ class Collector:
     def maintenance_once(self, now: int | None = None) -> None:
         now = now if now is not None else self.clock()
         if now - self._last_retention >= _DAY_MS:
-            removed = retention.purge_screenshots(
-                self.store, self.settings.paths.root, self.settings.retention.screenshot_days, now
-            )
-            log.info("retention: %d screenshot files removed", removed)
-            if self.settings.audio.keep_raw_audio:
-                removed = retention.purge_day_dirs(
-                    self.settings.paths.audio_archive,
-                    self.settings.audio.raw_audio_days,
+            # Set first: a failing step must not make this run again every minute.
+            self._last_retention = now
+            try:
+                removed = retention.purge_screenshots(
+                    self.store,
+                    self.settings.paths.root,
+                    self.settings.retention.screenshot_days,
                     now,
-                    (".wav",),
                 )
-                log.info("retention: %d raw audio files removed", removed)
+                log.info("retention: %d screenshot files removed", removed)
+            except Exception as exc:
+                log.warning("screenshot retention failed: %s", describe_error(exc))
+            if self.settings.audio.keep_raw_audio:
+                try:
+                    removed = retention.purge_day_dirs(
+                        self.settings.paths.audio_archive,
+                        self.settings.audio.raw_audio_days,
+                        now,
+                        (".wav",),
+                    )
+                    log.info("retention: %d raw audio files removed", removed)
+                except Exception as exc:
+                    log.warning("raw audio retention failed: %s", describe_error(exc))
             ocr_days = getattr(self.settings.retention, "ocr_text_days", 0)
             if ocr_days > 0:
                 try:
@@ -502,10 +524,71 @@ class Collector:
                     optimize()
                 except Exception as exc:
                     log.warning("db optimize failed: %s", describe_error(exc))
-            self._last_retention = now
         export = self.settings.export
         if export.enabled and now - self._last_export >= export.interval_min * 60_000:
             self.export_now(now)
+        self.semantic_index_tick(now)
+
+    # -- semantic index ----------------------------------------------------
+
+    def semantic_index_tick(self, now: int | None = None) -> bool:
+        """Start a background incremental semantic indexing run when due.
+
+        Returns True if a run was started. Without this, semantic/hybrid search only
+        saw what a manual `memorylog search index` (or the UI button) had embedded.
+        """
+        cfg = self.settings.semantic
+        interval_min = int(getattr(cfg, "auto_index_min", 0) or 0)
+        if not cfg.enabled or interval_min <= 0:
+            return False
+        now = now if now is not None else self.clock()
+        if now - self._last_semantic < interval_min * 60_000:
+            return False
+        if self._semantic_thread is not None and self._semantic_thread.is_alive():
+            return False
+        self._last_semantic = now
+        t = threading.Thread(target=self._semantic_index_run, name="semantic-index", daemon=True)
+        self._semantic_thread = t
+        t.start()
+        return True
+
+    def _semantic_index_run(self) -> None:
+        from memorylog import search_semantic
+
+        cfg = self.settings.semantic
+        models_root = self.settings.paths.models
+        if not search_semantic.is_semantic_model_present(models_root, cfg.model):
+            return
+        try:
+            from memorylog.audio.power import get_power_status
+
+            if not get_power_status().on_ac:
+                log.debug("semantic index skipped: on battery")
+                return
+        except Exception:
+            pass
+        _lower_thread_priority()
+        embedder = None
+        try:
+            embedder = search_semantic.OnnxTextEmbedder(
+                search_semantic.semantic_model_dir(models_root, cfg.model),
+                cfg.model,
+                cpu_threads=1,
+            )
+            counts = search_semantic.index_semantic_db(
+                self.store.db_path, embedder, max_items=_SEMANTIC_BATCH
+            )
+            if counts["total"]:
+                log.info(
+                    "semantic index: %d audio segments, %d meetings embedded",
+                    counts["audio"],
+                    counts["meeting"],
+                )
+        except Exception as exc:
+            log.warning("semantic indexing failed: %s", describe_error(exc))
+        finally:
+            # Release the ONNX session (~100 MB) until the next run.
+            del embedder
 
     def _yesterday_needs_export(self, yesterday: date) -> bool:
         """True if yesterday has recorded activity and its Markdown file is missing or stale."""
@@ -613,6 +696,13 @@ class Collector:
         closed = self.store.close_dangling()
         if closed:
             log.info("closed %d sessions left open by a previous run", closed)
+        # First daily maintenance (FTS optimize, OCR pruning) 15 min after start, not
+        # 10 s: it holds the DB lock and would stall capture right after log-on.
+        if self._last_retention == 0:
+            self._last_retention = self.clock() - _DAY_MS + _FIRST_MAINTENANCE_DELAY_MS
+        if self._last_semantic == 0:
+            interval = int(getattr(self.settings.semantic, "auto_index_min", 0) or 0) * 60_000
+            self._last_semantic = self.clock() - interval + _FIRST_SEMANTIC_DELAY_MS
         self._running = True
         specs: list[tuple[str, Callable[[], object], float | Callable[[], float], float]] = [
             ("sampler", self.sample_once, lambda: self.settings.collector.sample_interval_s, 0),
@@ -646,13 +736,19 @@ class Collector:
         for t in self._threads:
             if t.name == "sampler":
                 t.join(timeout=1.0)
+        # Every step is guarded: a failure (e.g. "database is locked") must not skip
+        # stopping audio or the final export.
         with self._lock:
-            self.sessionizer.close(self.clock())
+            self._guard("close session", lambda: self.sessionizer.close(self.clock()))
             if self._meeting_id is not None and self.meetings is not None:
                 end = self.meetings.last_seen or self.clock()
-                self.store.touch_meeting(self._meeting_id, end, closed=True)
+                meeting_id = self._meeting_id
                 self._meeting_id = None
-        self._set_meeting_active(False)
+                self._guard(
+                    "close meeting",
+                    lambda: self.store.touch_meeting(meeting_id, end, closed=True),
+                )
+        self._guard("meeting state", lambda: self._set_meeting_active(False))
         deadline = time.monotonic() + 3.0
         to_join = [t for t in self._threads if t.name != "sampler"]
         if self._ocr_thread is not None:
@@ -662,12 +758,32 @@ class Collector:
             if t.is_alive():
                 t.join(timeout=max(0.1, deadline - time.monotonic()))
         if self.ocr is not None:
-            self.ocr.close()
+            self._guard("ocr close", self.ocr.close)
         if self.audio is not None:
-            self.audio.stop()
+            self._guard("audio stop", self.audio.stop)
         if self.settings.export.enabled:
-            self.export_now()
+            self._guard("final export", self.export_now)
         log.info("collector stopped")
+
+    @staticmethod
+    def _guard(what: str, fn: Callable[[], object]) -> None:
+        try:
+            fn()
+        except Exception as exc:
+            log.error("shutdown step failed (%s): %s", what, describe_error(exc))
+
+
+def _lower_thread_priority() -> None:
+    try:
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        kernel32.SetThreadPriority.restype = wintypes.BOOL
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), _THREAD_PRIORITY_BELOW_NORMAL)
+    except (AttributeError, OSError):
+        pass
 
 
 def _acquire_single_instance(data_root: Path) -> object | None:
@@ -678,6 +794,12 @@ def _acquire_single_instance(data_root: Path) -> object | None:
     if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
         return None
     return handle
+
+
+_START_FAILED_MSG = (
+    "memorylog no ha podido arrancar la captura. Los detalles están en logs/daemon.log "
+    "(ejecuta `memorylog doctor` para un diagnóstico)."
+)
 
 
 def _message_box(text: str) -> None:
@@ -691,12 +813,13 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
     from memorylog.collector.probe import enable_dpi_awareness
     from memorylog.collector.resources import ResourceSampler
     from memorylog.collector.tray import Tray
-    from memorylog.logging_setup import setup_logging
+    from memorylog.logging_setup import install_excepthooks, setup_logging
     from memorylog.ui.launcher import UiSupervisor, open_ui
 
     paths = settings.paths
     paths.ensure()
     setup_logging(paths.logs, "daemon.log")
+    install_excepthooks()
     mutex = _acquire_single_instance(paths.root)
     if mutex is None:
         # Launched again (e.g. from the Start menu) while running: behave like an
@@ -731,25 +854,82 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
         is_autostart=autostart.is_enabled,
         toggle_autostart=_toggle_autostart,
     )
-    app = DaemonApp(
-        settings,
-        config_path,
-        tray,
-        build_collector_factory(config_path, tray),
-        hotkey_factory=HotkeyListener,
-        resource_sampler=ResourceSampler(),
-        ui_supervisor=UiSupervisor(config_path),
-    )
+    try:
+        app = DaemonApp(
+            settings,
+            config_path,
+            tray,
+            build_collector_factory(config_path, tray),
+            hotkey_factory=HotkeyListener,
+            resource_sampler=ResourceSampler(),
+            ui_supervisor=UiSupervisor(config_path),
+        )
+    except Exception as exc:
+        # E.g. the DB cannot be opened or migrated. Under pythonw nobody sees stderr.
+        log.critical("daemon failed to initialise: %s", describe_error(exc))
+        _message_box(_START_FAILED_MSG)
+        return 1
+
+    def _start() -> None:
+        # Runs on pystray's setup thread: an exception here would otherwise leave a
+        # tray icon that looks alive while nothing is captured.
+        try:
+            app.start()
+        except Exception as exc:
+            log.critical("daemon failed to start: %s", describe_error(exc))
+            _message_box(_START_FAILED_MSG)
+            tray.stop()
 
     shutdown_done = threading.Event()
     console_handler = _install_console_handler(tray.stop, shutdown_done)
+    _install_session_end_hook(tray, app.stop)
     try:
-        tray.run(app.start)
+        tray.run(_start)
     finally:
         app.stop()
         shutdown_done.set()
         ctypes.windll.kernel32.SetConsoleCtrlHandler(console_handler, False)
     return 0
+
+
+_WM_QUERYENDSESSION, _WM_ENDSESSION = 0x0011, 0x0016
+
+
+def _install_session_end_hook(tray, shutdown: Callable[[], None]) -> bool:
+    """Shut down cleanly on log-off / shutdown / restart.
+
+    Autostart runs under pythonw (no console), so the console control handler never
+    fires there. Windows sends WM_QUERYENDSESSION / WM_ENDSESSION to top-level
+    windows; pystray's hidden tray window is one, but its dispatcher answers unknown
+    messages with 0 (which for WM_QUERYENDSESSION means "block the shutdown").
+    The process may be terminated as soon as WM_ENDSESSION returns, so the cleanup
+    runs synchronously inside the handler.
+    """
+    icon = getattr(tray, "icon", None)
+    handlers = getattr(icon, "_message_handlers", None)
+    if not isinstance(handlers, dict):
+        log.info("session end hook unavailable (tray backend without message handlers)")
+        return False
+
+    def _query(_wparam, _lparam) -> int:
+        return 1  # never block log-off
+
+    def _end(wparam, _lparam) -> int:
+        if wparam:
+            log.info("session ending: shutting down")
+            try:
+                shutdown()
+            except Exception as exc:
+                log.error("shutdown on session end failed: %s", describe_error(exc))
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        return 0
+
+    handlers[_WM_QUERYENDSESSION] = _query
+    handlers[_WM_ENDSESSION] = _end
+    return True
 
 
 _CTRL_C_EVENT, _CTRL_BREAK_EVENT, _CTRL_CLOSE_EVENT = 0, 1, 2

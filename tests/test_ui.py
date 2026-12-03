@@ -235,6 +235,9 @@ def _run_ui_capture(settings, config, monkeypatch):
     import uvicorn
 
     monkeypatch.setattr(uvicorn.Server, "run", fake_run)
+    # Do not replace pytest's log handlers / excepthooks (or leave ui.log open in tmp).
+    monkeypatch.setattr("memorylog.logging_setup.setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr("memorylog.logging_setup.install_excepthooks", lambda: None)
     assert ui_server.run_ui(settings, config, open_browser=False) == 0
     return seen
 
@@ -1053,3 +1056,30 @@ def test_favicon_matches_tray_icon_and_needs_no_cookie(env):
     page = client.get("/day").text
     assert 'id="favicon"' in page and 'href="/icon/active.png"' in page
     assert client.get("/api/status").json()["meeting_active"] is False
+
+
+def test_privacy_purge_preview_then_confirmed_apply(env):
+    client, config, shot = env
+    login(client)
+    assert client.get("/privacy").status_code == 200
+    body = {"pattern": "(?i)presupuesto"}
+    # CSRF required like every POST.
+    assert client.post("/api/privacy/purge", json=body).status_code == 403
+    headers = {"x-csrf-token": CSRF}
+    preview = client.post("/api/privacy/purge", json=body, headers=headers).json()
+    assert preview["dry_run"] is True and preview["screenshots"] == 1
+    assert preview["days"] == ["2026-09-30"]
+    assert client.get(f"/shot/{shot}").status_code == 200  # nothing deleted yet
+
+    # Applying needs the typed confirmation word.
+    r = client.post("/api/privacy/purge", json={**body, "apply": True}, headers=headers)
+    assert r.status_code == 400 and "BORRAR" in r.json()["detail"]
+    r = client.post(
+        "/api/privacy/purge", json={**body, "apply": True, "confirm": "BORRAR"}, headers=headers
+    )
+    assert r.status_code == 200 and r.json()["dry_run"] is False
+    assert client.get(f"/shot/{shot}").status_code == 404
+    r = client.post("/api/privacy/purge", json={"pattern": "("}, headers=headers)
+    assert r.status_code == 400 and "Expresión regular" in r.json()["detail"]
+    r = client.post("/api/privacy/purge", json={}, headers=headers)
+    assert r.status_code == 400  # an unfiltered wipe is refused

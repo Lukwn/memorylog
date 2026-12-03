@@ -110,6 +110,28 @@ def test_invalid_change_keeps_previous_config(tmp_path):
     app.stop()
 
 
+def test_missing_or_empty_config_keeps_previous_settings(tmp_path):
+    app, config, base, tray = make_app(tmp_path)
+    first = app.collector
+    write(config, base.replace("interval_s = 30\n", "interval_s = 60\n", 1))
+    assert app.check_config() is True
+    current = app.collector
+    # Truncated by an editor mid-save: the defaults (no exclusions) must not be applied.
+    write(config, "")
+    assert app.check_config() is False
+    assert app.collector is current and not current.stopped
+    assert "vacío" in tray.messages[-1]
+    config.unlink()
+    assert app.check_config() is False
+    assert app.collector is current
+    # Once the file is back, the next change reloads normally.
+    write(config, base)
+    assert app.check_config() is True
+    assert app.collector.settings.screenshots.interval_s == 30
+    assert first.stopped
+    app.stop()
+
+
 def test_data_dir_change_requires_restart(tmp_path):
     app, config, base, tray = make_app(tmp_path)
     write(config, base.replace((tmp_path / "data").as_posix(), (tmp_path / "other").as_posix()))

@@ -108,6 +108,15 @@ class SearchHit:
     meeting: MeetingRow | None = None
 
 
+MIC_ALIASES = ("mic", "micrófono", "microfono")
+
+
+def app_like_pattern(app: str) -> str:
+    """LIKE pattern for a case-insensitive substring match (ESCAPE '\\')."""
+    esc = app.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{esc}%"
+
+
 class Reader:
     def __init__(self, db_path: Path) -> None:
         self._conn = connect(db_path, readonly=True)
@@ -537,19 +546,30 @@ class Reader:
             else:
                 return []
         if app and app.strip():
+            # Case-insensitive substring ("teams" matches "ms-teams.exe"): the same rule
+            # as the semantic search, the MCP tool and the web UI.
             app_low = app.strip().lower()
+            like = app_like_pattern(app_low)
             app_clauses = [
                 "(f.kind = 'title' AND EXISTS ("
                 " SELECT 1 FROM window_sessions w"
-                " WHERE w.id = f.ref_id AND LOWER(w.process_name) = ?))",
+                " WHERE w.id = f.ref_id AND LOWER(w.process_name) LIKE ? ESCAPE '\\'))",
                 "(f.kind = 'ocr' AND EXISTS ("
                 " SELECT 1 FROM screenshots s"
                 " JOIN window_sessions w ON w.id = s.window_session_id"
-                " WHERE s.id = f.ref_id AND LOWER(w.process_name) = ?))",
+                " WHERE s.id = f.ref_id AND LOWER(w.process_name) LIKE ? ESCAPE '\\'))",
             ]
-            params.extend([app_low, app_low])
+            params.extend([like, like])
+            if self.schema_version >= 9:
+                app_clauses.append(
+                    "(f.kind = 'meeting' AND EXISTS ("
+                    " SELECT 1 FROM meetings m WHERE m.id = f.ref_id"
+                    " AND (LOWER(m.app) LIKE ? ESCAPE '\\'"
+                    " OR LOWER(coalesce(m.service, '')) LIKE ? ESCAPE '\\')))"
+                )
+                params.extend([like, like])
             if self._has_audio:
-                if app_low in ("mic", "micrófono", "microfono"):
+                if app_low in MIC_ALIASES:
                     app_clauses.append(
                         "(f.kind = 'audio' AND EXISTS ("
                         " SELECT 1 FROM audio_segments a"
@@ -559,9 +579,9 @@ class Reader:
                     app_clauses.append(
                         "(f.kind = 'audio' AND EXISTS ("
                         " SELECT 1 FROM audio_segments a"
-                        " WHERE a.id = f.ref_id AND LOWER(a.source_process) = ?))"
+                        " WHERE a.id = f.ref_id AND LOWER(a.source_process) LIKE ? ESCAPE '\\'))"
                     )
-                    params.append(app_low)
+                    params.append(like)
             sql += " AND (" + " OR ".join(app_clauses) + ")"
         if sort == "relevance":
             sql += " ORDER BY bm25(search_fts) ASC, f.ts DESC LIMIT ?"
@@ -575,6 +595,7 @@ class Reader:
         title_ids = [r["ref_id"] for r in rows if r["kind"] == "title"]
         audio_ids = [r["ref_id"] for r in rows if r["kind"] == "audio"] if self._has_audio else []
         ocr_ids = [r["ref_id"] for r in rows if r["kind"] == "ocr"]
+        meeting_ids = [r["ref_id"] for r in rows if r["kind"] == "meeting"]
 
         sessions_by_id: dict[int, SessionRow] = {}
         if title_ids:
@@ -606,6 +627,12 @@ class Reader:
             ).fetchall():
                 shots_by_id[sh["id"]] = _shot_row(sh)
 
+        meetings_by_id: dict[int, MeetingRow] = {}
+        for mid in meeting_ids:
+            m = self.meeting(mid)
+            if m is not None:
+                meetings_by_id[mid] = m
+
         hits = []
         for r in rows:
             kind = r["kind"]
@@ -613,6 +640,9 @@ class Reader:
             session = sessions_by_id.get(ref_id) if kind == "title" else None
             audio = audio_by_id.get(ref_id) if kind == "audio" else None
             shot = shots_by_id.get(ref_id) if kind == "ocr" else None
+            meeting = meetings_by_id.get(ref_id) if kind == "meeting" else None
+            if kind == "meeting" and meeting is None:
+                continue
             hits.append(
                 SearchHit(
                     kind=kind,
@@ -621,6 +651,7 @@ class Reader:
                     audio=audio,
                     snippet=r["snip"],
                     shot=shot,
+                    meeting=meeting,
                 )
             )
         return hits
@@ -717,6 +748,30 @@ def update_meeting_meta(
                 "UPDATE meetings SET title = ?, notes = ? WHERE id = ?",
                 (clean_title, clean_notes, meeting_id),
             )
-            return cur.rowcount > 0
+            if cur.rowcount == 0:
+                return False
+            if version >= 9:
+                # Keep the keyword index in step (FTS kind 'meeting', since v9).
+                conn.execute(
+                    "DELETE FROM search_fts WHERE kind = 'meeting' AND ref_id = ?", (meeting_id,)
+                )
+                text = "\n".join(p for p in (clean_title, clean_notes) if p)
+                if text:
+                    start = conn.execute(
+                        "SELECT start_ts FROM meetings WHERE id = ?", (meeting_id,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "INSERT INTO search_fts (kind, ref_id, ts, text)"
+                        " VALUES ('meeting', ?, ?, ?)",
+                        (meeting_id, start, text),
+                    )
+            if version >= 8:
+                # The semantic vector describes the old text: drop it so the next
+                # (incremental) indexing run embeds the new title/notes.
+                conn.execute(
+                    "DELETE FROM semantic_embeddings WHERE kind = 'meeting' AND ref_id = ?",
+                    (meeting_id,),
+                )
+            return True
     finally:
         conn.close()

@@ -368,7 +368,10 @@ En `%LOCALAPPDATA%\memorylog\` (se puede cambiar con `[storage] data_dir`):
 `raw_audio_days`. Opcionalmente `[retention] ocr_text_days` (0 = conservar siempre) purga
 el texto OCR antiguo de la base de datos y de FTS5. Si olvidaste excluir una ventana o
 tramo sensible, `memorylog purge --from ... --to ... --process ... --pattern ...` simula el
-borrado y `--apply` lo ejecuta en todas las tablas, FTS5 y ficheros en disco. Para revisar
+borrado y `--apply` (tras pedir confirmación; `--yes` la omite) lo ejecuta en todas las
+tablas, FTS5 y ficheros en disco, y regenera los Markdown diarios afectados. Lo mismo se
+puede hacer desde la página **Privacidad** de la interfaz web (simular, escribir BORRAR y
+borrar). La página **Estado** muestra el latido del daemon (`status.json`). Para revisar
 o compactar la BD: `memorylog db stats` y `memorylog db vacuum`.
 
 ## Conexión con Claude y otros clientes (MCP)

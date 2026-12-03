@@ -19,7 +19,9 @@ def test_export_day_writes_timeline_and_totals(store, tmp_path):
 
     assert dest == out / "2026-09-30.md"
     text = dest.read_text(encoding="utf-8")
-    assert text.startswith("# Actividad 2026-09-30")
+    assert text.startswith("---\nfecha: 2026-09-30\n")
+    assert "\n# Actividad 2026-09-30\n" in text
+    assert "tiempo_activo: 30m" in text
     assert "| code.exe | 30m |" in text
     assert "- **09:00–09:30** (30m) code.exe — store.py - memorylog" in text
     assert "(10m) \\[inactivo\\]" in text
@@ -41,6 +43,34 @@ def test_export_regenerates_whole_file(store, tmp_path):
 def test_md_escape():
     assert md_escape("a|b *c* [d]") == "a\\|b \\*c\\* \\[d\\]"
     assert md_escape("a|b *c* [d]", table=False) == "a|b \\*c\\* \\[d\\]"
+    # Readable titles: no escaping for intraword underscores or a mid-line '#'.
+    assert md_escape("file_name.py - issue #12", table=False) == "file_name.py - issue #12"
+    assert md_escape("_draft_ notes", table=False) == "\\_draft\\_ notes"
+    assert md_escape("# heading", table=False) == "\\# heading"
+
+
+def test_export_groups_audio_by_meeting_and_keeps_notes_markdown(store, tmp_path):
+    m = store.open_meeting(T0, "Teams")
+    store.touch_meeting(m, T0 + 20 * MIN, closed=True)
+    update_meeting_meta(store.db_path, m, "Sprint review", "- **Decisión**: lanzar v2")
+    store.add_audio_segments(
+        "k1",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [
+            (T0 + 1 * MIN, T0 + 2 * MIN, "Empezamos la revisión del sprint.", 0.9),
+            (T0 + 60 * MIN, T0 + 61 * MIN, "Un vídeo fuera de la reunión.", 0.9),
+        ],
+    )
+    text = export_day(store.db_path, tmp_path / "md", date(2026, 9, 30), TimelineConfig())
+    text = text.read_text(encoding="utf-8")
+    assert "## Transcripciones de reuniones" in text
+    assert "### 📞 09:00–09:20 Teams — Sprint review" in text
+    meeting_part = text.split("### 📞")[1].split("## Audio")[0]
+    assert "Empezamos la revisión" in meeting_part and "fuera de la reunión" not in meeting_part
+    assert "fuera de la reunión" in text.split("## Audio")[1]
+    assert "  > - **Decisión**: lanzar v2" in text  # notes are not escaped
 
 
 def test_export_includes_meetings_and_keeps_pipes_outside_tables(store, tmp_path):

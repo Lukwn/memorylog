@@ -6,10 +6,13 @@ import argparse
 import logging
 import os
 import sys
+import tomllib
 from datetime import date
 from pathlib import Path
 
-from memorylog.config import load_settings
+from pydantic import ValidationError
+
+from memorylog.config import load_settings, summarise_config_error
 from memorylog.paths import default_config_path
 
 
@@ -68,8 +71,10 @@ def _parser() -> argparse.ArgumentParser:
     spk_merge = spk_sub.add_parser("merge", help="fusiona un perfil en otro")
     spk_merge.add_argument("source_name", help="perfil origen (se eliminará)")
     spk_merge.add_argument("target_name", help="perfil destino")
+    spk_merge.add_argument("--yes", action="store_true", help="no pedir confirmación")
     spk_del = spk_sub.add_parser("delete", help="elimina un perfil de voz")
     spk_del.add_argument("name", help="nombre del perfil")
+    spk_del.add_argument("--yes", action="store_true", help="no pedir confirmación")
     spk_reid = spk_sub.add_parser("reidentify", help="re-identifica segmentos guardados")
     spk_reid.add_argument(
         "--from", dest="from_ts", default=None, help="inicio ISO 8601 o YYYY-MM-DD"
@@ -90,6 +95,7 @@ def _parser() -> argparse.ArgumentParser:
     sem_dl.add_argument(
         "--model", default=None, help="nombre del modelo (multilingual-e5-small...)"
     )
+    sem_dl.add_argument("--yes", action="store_true", help="no pedir confirmación")
     sem_idx = sem_sub.add_parser("index", help="indexa segmentos de audio y notas de reuniones")
     sem_idx.add_argument(
         "--limit", type=int, default=None, help="máximo de elementos por ejecución"
@@ -126,6 +132,7 @@ def _parser() -> argparse.ArgumentParser:
     purge.add_argument(
         "--apply", action="store_true", help="ejecutar el borrado definitivo (sin esto solo simula)"
     )
+    purge.add_argument("--yes", action="store_true", help="con --apply, no pedir confirmación")
     db = sub.add_parser("db", help="estadísticas y mantenimiento de la base de datos")
     db_sub = db.add_subparsers(dest="db_command", required=True)
     db_sub.add_parser("stats", help="tamaño, filas por tabla y uso de disco")
@@ -181,7 +188,15 @@ def main(argv: list[str] | None = None) -> int:
             print("Creado." if autostart.start_menu_enabled() else "No creado.")
         return 0
 
-    settings = load_settings(config_path)
+    try:
+        settings = load_settings(config_path)
+    except (ValidationError, tomllib.TOMLDecodeError) as exc:
+        msg = f"config.toml no válido ({summarise_config_error(exc)}): {config_path}"
+        print(msg, file=sys.stderr)
+        if args.command == "daemon":
+            # Autostart runs under pythonw: without a window nobody would see the error.
+            _show_message_box(msg)
+        return 2
 
     if args.command == "daemon":
         from memorylog.collector.daemon import run_daemon
@@ -302,14 +317,9 @@ def _audio_command(args, settings) -> int:
             f"Se va a descargar el modelo '{name}'"
             + (f" (~{size} MB)" if size else "")
             + f" desde Hugging Face ({models.repo_id(name)}) a {dest}.\n"
-            "Es la única conexión de red que hace memorylog."
+            "Las descargas de modelos son las únicas conexiones de red de memorylog."
         )
-        if not args.yes and input("¿Continuar? [s/N] ").strip().lower() not in (
-            "s",
-            "si",
-            "sí",
-            "y",
-        ):
+        if not args.yes and not _confirm():
             print("Cancelado.")
             return 1
         models.download(root, name)
@@ -417,18 +427,27 @@ def _audio_worker(settings) -> int:
         speaker_model_path,
     )
     from memorylog.audio.spool import Spool
-    from memorylog.audio.worker import run_worker, set_low_priority, whisper_transcriber
-    from memorylog.logging_setup import describe_error, setup_logging
+    from memorylog.audio.worker import (
+        WORKER_EXIT_MODEL_LOAD,
+        WORKER_EXIT_NO_MODEL,
+        ModelLoadError,
+        run_worker,
+        set_low_priority,
+        whisper_transcriber,
+    )
+    from memorylog.logging_setup import describe_error, install_excepthooks, setup_logging
 
     models.force_offline()
     setup_logging(settings.paths.logs, "audio-worker.log")
+    install_excepthooks()
     # Third-party loggers could include transcribed text at DEBUG level.
     logging.getLogger("faster_whisper").setLevel(logging.WARNING)
     set_low_priority()
     cfg = settings.audio
     spk_cfg = settings.speakers
     if not models.is_present(settings.paths.models, cfg.model):
-        return 3
+        logging.getLogger(__name__).error("audio worker: model files missing")
+        return WORKER_EXIT_NO_MODEL
 
     def factory():
         embedder = None
@@ -449,7 +468,14 @@ def _audio_worker(settings) -> int:
             min_speaker_segment_s=spk_cfg.min_segment_s,
         )
 
-    run_worker(Spool(settings.paths.audio_spool), factory, cfg.worker_idle_exit_s)
+    try:
+        run_worker(Spool(settings.paths.audio_spool), factory, cfg.worker_idle_exit_s)
+    except ModelLoadError:
+        return WORKER_EXIT_MODEL_LOAD
+    except Exception as exc:
+        # stderr goes to DEVNULL: leave the cause in audio-worker.log.
+        logging.getLogger(__name__).critical("audio worker crashed: %s", describe_error(exc))
+        return 1
     return 0
 
 
@@ -479,12 +505,7 @@ def _speakers_command(args, settings) -> int:
             f" desde Hugging Face ({spec['repo']}) a {dest}.\n"
             "Es una descarga explícita sin telemetría."
         )
-        if not args.yes and input("¿Continuar? [s/N] ").strip().lower() not in (
-            "s",
-            "si",
-            "sí",
-            "y",
-        ):
+        if not args.yes and not _confirm():
             print("Cancelado.")
             return 1
         spk_audio.download_speaker_model(models_root, name)
@@ -604,6 +625,10 @@ def _speakers_command(args, settings) -> int:
         if src is None or dst is None:
             _print("No se encontró alguno de los perfiles indicados.")
             return 1
+        _print(f"Se fusionará '{src.name}' en '{dst.name}' y se eliminará '{src.name}'.")
+        if not args.yes and not _confirm():
+            print("Cancelado.")
+            return 1
         try:
             moved = spk_db.merge_speakers(db_path, src.id, dst.id)
         except (ValueError, LookupError) as exc:
@@ -616,6 +641,10 @@ def _speakers_command(args, settings) -> int:
         target = spk_db.get_speaker_by_name(db_path, args.name)
         if target is None:
             _print(f"No existe el perfil '{args.name}'.")
+            return 1
+        _print(f"Se eliminará el perfil '{target.name}' (sus segmentos quedarán sin asignar).")
+        if not args.yes and not _confirm():
+            print("Cancelado.")
             return 1
         spk_db.delete_speaker(db_path, target.id)
         _print(f"Perfil '{target.name}' eliminado.")
@@ -684,7 +713,14 @@ def _search_command(args, settings) -> int:
             supported = ", ".join(search_semantic.SEMANTIC_MODELS)
             _print(f"Modelo desconocido '{model_name}'. Disponibles: {supported}.")
             return 2
-        _print(f"Descargando modelo semántico '{model_name}' (~{spec['size_mb']} MB)…")
+        _print(
+            f"Se va a descargar el modelo semántico '{model_name}' (~{spec['size_mb']} MB)"
+            f" desde Hugging Face a {models_root}.\n"
+            "Las descargas de modelos son las únicas conexiones de red de memorylog."
+        )
+        if not args.yes and not _confirm():
+            print("Cancelado.")
+            return 1
         dest = search_semantic.download_semantic_model(models_root, model_name)
         _print(f"Modelo listo en {dest}")
         return 0
@@ -732,7 +768,9 @@ def _search_command(args, settings) -> int:
             semantic_cfg=sem_cfg,
             models_dir=models_root,
         )
-        _print(tools.search(args.query_text, speaker=args.speaker, mode=args.mode))
+        _print(
+            tools.search(args.query_text, speaker=args.speaker, mode=args.mode, limit=args.limit)
+        )
         return 0
 
     return 1
@@ -771,6 +809,7 @@ def _purge_command(args, settings) -> int:
     import re
 
     from memorylog.db.store import Store
+    from memorylog.export_md import refresh_exports
     from memorylog.timeutil import parse_time
 
     try:
@@ -782,37 +821,58 @@ def _purge_command(args, settings) -> int:
     if not settings.paths.db.exists():
         _print("Aún no existe la base de datos: no hay nada que borrar.")
         return 0
-    store = Store(settings.paths.db)
+
+    def _run(dry_run: bool):
+        store = Store(settings.paths.db)
+        try:
+            return store.purge(
+                start_ms=start_ms,
+                end_ms=end_ms,
+                process=args.process,
+                pattern=args.pattern,
+                dry_run=dry_run,
+                data_root=settings.paths.root,
+            )
+        finally:
+            store.close()
+
+    def _render(summary) -> list[str]:
+        verb = "Se borrarían" if summary.dry_run else "Borrados"
+        return [
+            f"{verb}:",
+            f"  sesiones de ventana: {summary.sessions}",
+            f"  capturas: {summary.screenshots}",
+            f"  segmentos de audio: {summary.audio_segments}",
+            f"  reuniones: {summary.meetings}",
+            f"  entradas de búsqueda (FTS): {summary.fts_rows}",
+            f"  ficheros en disco: {summary.files_removed}",
+        ]
+
     try:
-        summary = store.purge(
-            start_ms=start_ms,
-            end_ms=end_ms,
-            process=args.process,
-            pattern=args.pattern,
-            dry_run=not args.apply,
-            data_root=settings.paths.root,
-        )
+        preview = _run(dry_run=True)
     except (ValueError, re.error) as exc:
         _print(f"Filtro no válido: {exc}")
         return 2
-    finally:
-        store.close()
-
-    verb = "Se borrarían" if summary.dry_run else "Borrados"
-    lines = [
-        f"{verb}:",
-        f"  sesiones de ventana: {summary.sessions}",
-        f"  capturas: {summary.screenshots}",
-        f"  segmentos de audio: {summary.audio_segments}",
-        f"  reuniones: {summary.meetings}",
-        f"  entradas de búsqueda (FTS): {summary.fts_rows}",
-        f"  ficheros en disco: {summary.files_removed}",
-    ]
-    if summary.dry_run:
-        if summary.total_rows or summary.fts_rows or summary.files_removed:
-            lines.append("Simulación (sin cambios). Añade --apply para borrar definitivamente.")
-        else:
-            lines.append("Sin coincidencias para los filtros indicados.")
+    nothing = not (preview.total_rows or preview.fts_rows or preview.files_removed)
+    if nothing:
+        _print("Sin coincidencias para los filtros indicados.")
+        return 0
+    lines = _render(preview)
+    if not args.apply:
+        lines.append("Simulación (sin cambios). Añade --apply para borrar definitivamente.")
+        _print("\n".join(lines))
+        return 0
+    _print("\n".join(lines))
+    if not args.yes and not _confirm("¿Borrar definitivamente? No se puede deshacer. [s/N] "):
+        print("Cancelado.")
+        return 1
+    summary = _run(dry_run=False)
+    lines = _render(summary)
+    rewritten = refresh_exports(
+        settings.paths.db, settings.export_dir, summary.days, settings.timeline
+    )
+    if rewritten:
+        lines.append(f"  Markdown regenerados: {rewritten}")
     _print("\n".join(lines))
     return 0
 
@@ -901,6 +961,29 @@ def _db_command(args, settings) -> int:
     return 1
 
 
+def _recent_log_problems(logs_dir: Path, hours: int = 24) -> dict[str, int]:
+    """Count ERROR/CRITICAL lines per log file in the last `hours` (counts only)."""
+    from datetime import datetime, timedelta
+
+    cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+    counts: dict[str, int] = {}
+    if not logs_dir.is_dir():
+        return counts
+    for path in logs_dir.glob("*.log"):
+        n = 0
+        try:
+            with path.open(encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    # LOG_FORMAT: "YYYY-MM-DD HH:MM:SS,mmm LEVEL ..."
+                    if line[:19] >= cutoff and (" ERROR " in line or " CRITICAL " in line):
+                        n += 1
+        except OSError:
+            continue
+        if n:
+            counts[path.name] = n
+    return counts
+
+
 def _doctor_command(config_path: Path) -> int:
     import shutil
     import sqlite3
@@ -912,6 +995,7 @@ def _doctor_command(config_path: Path) -> int:
     from memorylog.audio.spool import Spool
     from memorylog.db.queries import Reader
     from memorylog.db.schema import SCHEMA_VERSION
+    from memorylog.health import describe_status, read_status
     from memorylog.timeutil import fmt_duration, now_ms
 
     lines: list[str] = ["Diagnóstico de memorylog:"]
@@ -961,7 +1045,7 @@ def _doctor_command(config_path: Path) -> int:
             if last is not None:
                 age = max(0, now_ms() - last)
                 state = "en marcha" if age < 60_000 else f"detenido hace {fmt_duration(age)}"
-                lines.append(f"  [INFO] Colector: {state}")
+                lines.append(f"  [INFO] Colector (según la BD): {state}")
         except sqlite3.Error as exc:
             ok = False
             lines.append(f"  [ERROR] Base de datos: {type(exc).__name__}")
@@ -969,6 +1053,11 @@ def _doctor_command(config_path: Path) -> int:
     else:
         lines.append(f"  [AVISO] Base de datos aún no creada ({db_path})")
         ocr_counts = {}
+
+    health = read_status(settings.paths.root)
+    for text in describe_status(health):
+        problem = health is None or health.get("stale") or "fallos" in text or "detenid" in text
+        lines.append(f"  [{'AVISO' if problem else 'INFO'}] {text}")
 
     try:
         from memorylog.ocr.engine import available_languages
@@ -980,9 +1069,21 @@ def _doctor_command(config_path: Path) -> int:
         tag = "OK" if langs else "AVISO"
         lang_txt = ", ".join(langs) if langs else "ninguno instalado"
         pend = ocr_counts.get("pending", 0)
+        oldest_txt = ""
+        if pend and db_path.exists():
+            try:
+                r = Reader(db_path)
+                try:
+                    oldest = r.ocr_stats(now_ms())["oldest_pending_ts"]
+                finally:
+                    r.close()
+                if oldest:
+                    oldest_txt = f" (la más antigua hace {fmt_duration(max(0, now_ms() - oldest))})"
+            except sqlite3.Error:
+                pass
         lines.append(
             f"  [{tag}] OCR de Windows: idioma '{settings.ocr.language}'"
-            f" · instalados: {lang_txt} · pendientes: {pend}"
+            f" · instalados: {lang_txt} · pendientes: {pend}{oldest_txt}"
         )
     else:
         lines.append("  [INFO] OCR de Windows: desactivado en configuración")
@@ -997,11 +1098,17 @@ def _doctor_command(config_path: Path) -> int:
             else {"pending_chunks": 0, "pending_seconds": 0, "awaiting_ingest": 0}
         )
         spool_mb = _dir_bytes(spool_dir) / (1024 * 1024)
+        oldest = spool_stats.get("oldest_pending_ts")
+        oldest_txt = (
+            f", el más antiguo de hace {fmt_duration(max(0, now_ms() - oldest))}"
+            if spool_stats["pending_chunks"] and oldest
+            else ""
+        )
         lines.append(
             f"  [{tag}] Audio: modelo '{settings.audio.model}'"
             f" ({'presente' if present else 'NO descargado'})"
             f" · cola: {spool_stats['pending_chunks']} trozos"
-            f" ({spool_mb:.1f} / {settings.audio.max_spool_mb} MB)"
+            f" ({spool_mb:.1f} / {settings.audio.max_spool_mb} MB{oldest_txt})"
         )
     else:
         lines.append("  [INFO] Audio: desactivado en configuración")
@@ -1071,6 +1178,14 @@ def _doctor_command(config_path: Path) -> int:
         lines.append(f"  [INFO] Integración Windows: arranque {auto_s} · menú Inicio {menu_s}")
     except Exception:
         lines.append("  [INFO] Integración Windows: no disponible")
+
+    logs_dir = settings.paths.logs
+    recent = _recent_log_problems(logs_dir)
+    if recent:
+        detail = ", ".join(f"{name}: {n}" for name, n in sorted(recent.items()))
+        lines.append(f"  [AVISO] Logs ({logs_dir}): errores en las últimas 24 h -> {detail}")
+    else:
+        lines.append(f"  [OK] Logs ({logs_dir}): sin errores en las últimas 24 h")
 
     target_dir = settings.paths.root if settings.paths.root.exists() else settings.paths.root.parent
     try:
@@ -1199,6 +1314,25 @@ def _mcp_config_command() -> int:
     ]
     _print("\n".join(lines))
     return 0
+
+
+def _show_message_box(text: str) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.user32.MessageBoxW(None, text, "memorylog", 0x30)
+    except Exception:
+        pass
+
+
+def _confirm(question: str = "¿Continuar? [s/N] ") -> bool:
+    try:
+        answer = input(question)
+    except (EOFError, OSError):
+        return False
+    return answer.strip().lower() in ("s", "si", "sí", "y", "yes")
 
 
 def _print(text: str) -> None:

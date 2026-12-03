@@ -110,6 +110,7 @@ LABELS: dict[str, str] = {
     "semantic.enabled": "Búsqueda semántica activada",
     "semantic.model": "Modelo de vectores de texto",
     "semantic.min_score": "Similitud mínima semántica (0.05-0.95)",
+    "semantic.auto_index_min": "Indexar en segundo plano cada (min, 0 = no)",
     "ocr.enabled": "OCR activado",
     "ocr.language": "Idioma del OCR",
     "ocr.similarity": "Parecido para considerar repetido (0-1)",
@@ -228,6 +229,10 @@ DESCRIPTIONS: dict[str, str] = {
     "semantic.enabled": "Permite buscar por significado o sinónimos además de palabras exactas.",
     "semantic.model": "Modelo ONNX descargado con `memorylog search download-model`.",
     "semantic.min_score": "Similitud coseno mínima para mostrar un resultado semántico.",
+    "semantic.auto_index_min": (
+        "El colector añade al índice semántico el audio y las notas nuevas cada N minutos"
+        " (con poca prioridad y solo enchufado a la corriente)."
+    ),
     "ocr.enabled": "Extrae texto de las capturas usando el OCR local integrado en Windows.",
     "ocr.language": "«auto» usa el idioma del perfil o elige un paquete de Windows instalado.",
     "ocr.similarity": "Similitud (0-1) a partir de la cual se omite guardar texto repetido.",

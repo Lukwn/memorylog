@@ -2,9 +2,9 @@
 {% block title %}Día{% endblock %}
 {% block content %}
 <section class="toolbar">
-  <button id="prev" type="button" title="Día anterior (←)">◀</button>
-  <input id="date" type="date">
-  <button id="next" type="button" title="Día siguiente (→)">▶</button>
+  <button id="prev" type="button" title="Día anterior (←)" aria-label="Día anterior">◀</button>
+  <input id="date" type="date" aria-label="Fecha">
+  <button id="next" type="button" title="Día siguiente (→)" aria-label="Día siguiente">▶</button>
   <button id="today" type="button">Hoy</button>
   <div class="tabs" role="group" aria-label="Rango">
     <button type="button" data-range="workday" class="tab" title="Tu jornada (Esc)">Jornada</button>

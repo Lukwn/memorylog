@@ -107,6 +107,28 @@ async function refresh() {
     ["Anteriores al OCR", String(n("none"))],
   ]);
 
+  const h = body.daemon;
+  if (h) {
+    if (!h.known) setState("daemon-state", "Sin señal", "warn");
+    else if (h.stale) setState("daemon-state", "Sin latido reciente", "warn");
+    else setState("daemon-state", "En marcha", "ok");
+    document
+      .getElementById("daemon-lines")
+      .replaceChildren(...(h.lines || []).map((line) => el("li", { text: line })));
+  }
+
+  const s = body.speakers;
+  if (s) {
+    if (!s.enabled) setState("speakers-state", "Desactivado", "muted");
+    else if (!s.model_present) setState("speakers-state", "Falta el modelo", "warn");
+    else setState("speakers-state", "Activo", "ok");
+    fillList("speakers-list", [
+      ["Modelo", s.model || "—"],
+      ["Modelo descargado", s.model_present ? "sí" : "no (memorylog speakers download-model)"],
+      ["Voces registradas", String(s.speaker_count ?? 0)],
+    ]);
+  }
+
   const d = body.disk;
   if (d) {
     setState("disk-total", formatBytes(d.total_bytes), "muted");

@@ -280,6 +280,33 @@ def test_monitors_all_skips_excluded_and_screen_excluded_non_foreground(tmp_path
     store.close()
 
 
+def test_monitors_all_fails_closed_when_window_list_fails(tmp_path):
+    from memorylog.collector.probe import Rect
+
+    m1 = Rect(0, 0, 1920, 1080)
+    s = Settings(
+        storage={"data_dir": tmp_path / "data"},
+        screenshots={"monitors": "all"},
+        exclusions={"processes": ["KeePassXC.exe"]},
+    )
+    s.paths.ensure()
+    store = Store(s.paths.db)
+
+    class BrokenProbe(FakeProbe):
+        def visible_windows(self):
+            raise OSError("EnumWindows failed")
+
+    probe = BrokenProbe()
+    probe.fg = fg("code.exe", "notes.md", hwnd=9)
+    grabber = FakeGrabber()
+    collector = Collector(s, store, probe, lambda: grabber, clock=lambda: T0)
+    collector.sample_once(T0)
+    assert collector._excluded_monitors([m1]) == {1}
+    assert collector.screenshot_once(T0) == 0
+    assert grabber.grabs == []
+    store.close()
+
+
 def test_monitors_all_discards_monitor_becoming_excluded_mid_grab(tmp_path):
     from memorylog.collector.probe import Rect, VisibleWindow
 

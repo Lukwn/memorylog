@@ -21,17 +21,30 @@ def day_bounds(d: date) -> tuple[int, int]:
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
+class InvalidTimeError(ValueError):
+    """A user/LLM-supplied time that is not ISO 8601; the message is Spanish and safe to show."""
+
+
 def parse_time(value: str, *, is_end: bool = False) -> int:
     """Parse ISO 8601 or YYYY-MM-DD (local time when no offset is given).
 
     A bare date means the start of that day, or the start of the next day
     when `is_end` is true, so `("2026-09-30", "2026-09-30")` covers the whole day.
+    Raises InvalidTimeError (a ValueError) with a Spanish message.
     """
+    raw = value
     value = value.strip()
-    if len(value) == 10:
-        d = date.fromisoformat(value)
-        return day_bounds(d)[1 if is_end else 0]
-    dt = datetime.fromisoformat(value)
+    try:
+        if len(value) == 10:
+            d = date.fromisoformat(value)
+            return day_bounds(d)[1 if is_end else 0]
+        dt = datetime.fromisoformat(value)
+    except (ValueError, TypeError) as exc:
+        shown = raw if len(raw) <= 40 else raw[:39] + "…"
+        raise InvalidTimeError(
+            f"Fecha u hora no válida: {shown!r}. Usa ISO 8601 ('2026-09-30T09:00')"
+            " o una fecha ('2026-09-30')."
+        ) from exc
     if dt.tzinfo is None:
         dt = dt.astimezone()
     return round(dt.timestamp() * 1000)

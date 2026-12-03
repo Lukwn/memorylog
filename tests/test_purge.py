@@ -106,12 +106,26 @@ def test_purge_dry_run_and_apply_across_tables_fts_and_files(store, tmp_path):
     assert dry.screenshots == 1
     assert dry.audio_segments == 1
     assert dry.meetings == 1
-    assert dry.fts_rows == 3
+    assert dry.fts_rows == 4  # title, ocr, audio and the meeting title (v9)
     assert dry.files_removed == 2
     assert jpg_bad.exists() and wav_bad.exists()
 
+    assert dry.days == (to_local(T0).date(),)
+
+    # An existing Markdown export of that day still quotes the purged data...
+    from memorylog.config import TimelineConfig
+    from memorylog.export_md import export_day, refresh_exports
+
+    out_dir = tmp_path / "daily"
+    md = export_day(store.db_path, out_dir, to_local(T0).date(), TimelineConfig())
+    assert "Banca Secreta" in md.read_text(encoding="utf-8")
+
     # Apply removes matched DB rows, FTS rows, and disk files, preserving unrelated data.
     applied = store.purge(pattern="(?i)banca secreta", dry_run=False, data_root=root)
+    # ...until it is regenerated from the purged DB.
+    assert refresh_exports(store.db_path, out_dir, applied.days, TimelineConfig()) == 1
+    assert "Banca Secreta" not in md.read_text(encoding="utf-8")
+    assert list(out_dir.glob("*.tmp")) == []
     assert applied.dry_run is False
     assert applied.sessions == 1
     assert applied.screenshots == 1

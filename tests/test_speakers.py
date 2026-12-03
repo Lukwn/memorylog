@@ -369,7 +369,7 @@ def test_cli_speakers_commands(tmp_path, capsys):
     assert main(["--config", str(cfg_path), "speakers", "rename", "Ana", "Ana Maria"]) == 0
     assert "Ana Maria" in capsys.readouterr().out
 
-    assert main(["--config", str(cfg_path), "speakers", "delete", "Ana Maria"]) == 0
+    assert main(["--config", str(cfg_path), "speakers", "delete", "Ana Maria", "--yes"]) == 0
     assert "eliminado" in capsys.readouterr().out
 
 
@@ -521,7 +521,7 @@ def test_ui_speakers_endpoints_and_day_meeting_labeling(tmp_path):
 
     # Verify DB schema version stayed intact
     conn = sqlite3.connect(settings.paths.db)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 9
     conn.close()
 
 

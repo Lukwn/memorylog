@@ -27,7 +27,14 @@ log = logging.getLogger(__name__)
 
 _SUPERVISE_S = 2.0
 _WORKER_RETRY_S = 60.0
+_WORKER_MAX_RETRY_S = 1800.0
 _WORKER_BUSY_RETRY_S = 5.0
+_WORKER_NOTIFY_AFTER = 3  # consecutive failed exits before telling the user
+_CAPTURE_RESTART_S = 60.0
+_DROP_NOTIFY_S = 3600.0
+# Mirrors memorylog.audio.worker (not imported: it pulls in faster-whisper).
+_EXIT_NO_MODEL = 3
+_EXIT_MODEL_LOAD = 4
 _BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -118,6 +125,17 @@ class AudioService:
         self._job: _WorkerJob | None = None
         self.status = "desactivado"
         self._echo_ms = round(self.cfg.echo_window_s * 1000)
+        self._capture_thread: threading.Thread | None = None
+        self._capture_restart_at = 0.0
+        self._drop_notified_at: float | None = None
+        # Health counters (no audio content), exposed through health() / status.json.
+        self.worker_starts = 0
+        self.worker_failures = 0  # consecutive non-zero exits
+        self.worker_failures_total = 0
+        self.last_exit_code: int | None = None
+        self.last_exit_at: float | None = None
+        self.dropped_chunks = 0
+        self.capture_restarts = 0
 
     def start(self) -> None:
         if not self.cfg.enabled or not (self.cfg.capture_system or self.cfg.capture_mic):
@@ -185,17 +203,51 @@ class AudioService:
                     echo_buffer=self._echo_buffer,
                 )
             )
-        # One thread owns PortAudio for every source (it is not thread-safe).
-        t = threading.Thread(
-            target=run_capture, args=(self.pipelines, self._stop), name="audio-capture", daemon=True
-        )
-        t.start()
-        self._threads.append(t)
+        self._start_capture_thread()
         t = threading.Thread(target=self._supervise, name="audio-supervisor", daemon=True)
         t.start()
         self._threads.append(t)
         self._set_status("activo")
         log.info("audio service started (%s)", ", ".join(p.kind for p in self.pipelines))
+
+    def _start_capture_thread(self) -> None:
+        # One thread owns PortAudio for every source (it is not thread-safe).
+        t = threading.Thread(
+            target=run_capture, args=(self.pipelines, self._stop), name="audio-capture", daemon=True
+        )
+        t.start()
+        self._capture_thread = t
+        self._threads.append(t)
+
+    def _check_capture_thread(self, now: float) -> None:
+        """Restart the capture thread if it died (otherwise status says 'activo' forever)."""
+        t = self._capture_thread
+        if t is None or t.is_alive() or self._stop.is_set() or not self.pipelines:
+            return
+        if now < self._capture_restart_at:
+            return
+        log.error("audio capture thread died; restarting it")
+        self._threads = [x for x in self._threads if x is not t]
+        self.capture_restarts += 1
+        self._capture_restart_at = now + _CAPTURE_RESTART_S
+        self._start_capture_thread()
+
+    def health(self) -> dict:
+        """Counters for status.json / get_status / doctor (never audio content)."""
+        t = self._capture_thread
+        return {
+            "status": self.status,
+            "capture_alive": bool(t is not None and t.is_alive()),
+            "capture_restarts": self.capture_restarts,
+            "last_chunk_at": self.spool.last_chunk_at,
+            "worker_running": self._worker is not None and self._worker.poll() is None,
+            "worker_starts": self.worker_starts,
+            "worker_failures": self.worker_failures,
+            "worker_failures_total": self.worker_failures_total,
+            "last_exit_code": self.last_exit_code,
+            "last_exit_at": self.last_exit_at,
+            "dropped_chunks": self.dropped_chunks,
+        }
 
     def stop(self) -> None:
         self._stop.set()
@@ -272,10 +324,25 @@ class AudioService:
         self._worker_threads = None
         self._reconfigure_after_key = None
         self._watchdog_key = None
+        self.last_exit_code = code
+        self.last_exit_at = time.time()
         if code != 0:
-            log.warning("audio worker exited with code %d", code)
-            self._worker_retry_at = now + _WORKER_RETRY_S
-        elif now - self._worker_started_at < _SUPERVISE_S:
+            self.worker_failures += 1
+            self.worker_failures_total += 1
+            # Exponential backoff: 60 s, 2 min, 4 min... capped at 30 min.
+            delay = min(_WORKER_RETRY_S * 2 ** (self.worker_failures - 1), _WORKER_MAX_RETRY_S)
+            log.warning(
+                "audio worker exited with code %d (%d in a row); retrying in %ds",
+                code,
+                self.worker_failures,
+                int(delay),
+            )
+            self._worker_retry_at = now + delay
+            if self.worker_failures == _WORKER_NOTIFY_AFTER:
+                self.notify(_worker_failure_message(code))
+            return
+        self.worker_failures = 0
+        if now - self._worker_started_at < _SUPERVISE_S:
             # Exited cleanly almost immediately (e.g. another worker holds the mutex).
             self._worker_retry_at = now + _WORKER_BUSY_RETRY_S
 
@@ -297,10 +364,19 @@ class AudioService:
                 clip_max_s=spk.clip_max_s,
             )
         max_spool_mb = int(getattr(self.cfg, "max_spool_mb", 500))
-        if max_spool_mb > 0:
-            self.spool.enforce_cap(max_spool_mb)
-
         now = self._clock()
+        if max_spool_mb > 0:
+            dropped = self.spool.enforce_cap(max_spool_mb)
+            if dropped:
+                self.dropped_chunks += dropped
+                if self._drop_notified_at is None or now - self._drop_notified_at >= _DROP_NOTIFY_S:
+                    self._drop_notified_at = now
+                    self.notify(
+                        "Se descartó audio pendiente de transcribir: la cola superó "
+                        f"{max_spool_mb} MB ([audio] max_spool_mb)."
+                    )
+
+        self._check_capture_thread(now)
         self._reap_worker(now)
         pending_keys = self.spool.pending_keys()
         pending = len(pending_keys)
@@ -342,8 +418,8 @@ class AudioService:
             self._reconfigure_after_key = None
             if self._worker is not None and pending == 0:
                 self._terminate_worker()
-            assert pause_status is not None
-            self._set_status(f"{pause_status} · {pending} pendientes" if pending else pause_status)
+            label = pause_status or "en pausa"
+            self._set_status(f"{label} · {pending} pendientes" if pending else label)
             return
 
         if self._worker is not None and self._worker_threads != target_threads:
@@ -359,7 +435,12 @@ class AudioService:
 
         if pending:
             self._ensure_worker(target_threads, cpu_affinity)
-        self._set_status(f"{pending} pendientes" if pending else "activo")
+        status = f"{pending} pendientes" if pending else "activo"
+        if self.worker_failures:
+            status += " · transcriptor con errores"
+        if self._capture_thread is not None and not self._capture_thread.is_alive():
+            status += " · captura detenida"
+        self._set_status(status)
 
     def _supervise(self) -> None:
         while not self._stop.wait(_SUPERVISE_S):
@@ -383,10 +464,28 @@ class AudioService:
             self.config_path, cpu_threads=threads, cpu_affinity=affinity
         )
         self._worker_threads = threads
+        self.worker_starts += 1
         self._worker_started_at = now
         self._watchdog_since = now
         self._job.assign(self._worker)
         log.info("audio worker started (%d threads)", threads)
+
+
+def _worker_failure_message(code: int) -> str:
+    if code == _EXIT_NO_MODEL:
+        return (
+            "El transcriptor de audio no arranca: falta el modelo. "
+            "Ejecuta `memorylog audio download-model`."
+        )
+    if code == _EXIT_MODEL_LOAD:
+        return (
+            "El transcriptor de audio no puede cargar el modelo (¿fichero dañado o DLL de CUDA?). "
+            "Detalles en logs/audio-worker.log."
+        )
+    return (
+        f"El transcriptor de audio se ha cerrado con error varias veces (código {code}). "
+        "Detalles en logs/audio-worker.log."
+    )
 
 
 def spawn_worker(

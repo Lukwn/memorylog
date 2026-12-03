@@ -38,7 +38,10 @@ def test_cli_purge_db_stats_vacuum_and_doctor(tmp_path, capsys):
     assert "Filtro no válido" in capsys.readouterr().out
 
     # Apply purge
-    assert main(["--config", str(cfg_path), "purge", "--process", "chrome.exe", "--apply"]) == 0
+    assert (
+        main(["--config", str(cfg_path), "purge", "--process", "chrome.exe", "--apply", "--yes"])
+        == 0
+    )
     out = capsys.readouterr().out
     assert "Borrados:" in out and "sesiones de ventana: 1" in out
 
@@ -46,7 +49,7 @@ def test_cli_purge_db_stats_vacuum_and_doctor(tmp_path, capsys):
     assert main(["--config", str(cfg_path), "db", "stats"]) == 0
     stats_out = capsys.readouterr().out
     assert (
-        "esquema v8" in stats_out
+        "esquema v9" in stats_out
         and "window_sessions: 1" in stats_out
         and "speakers: 0" in stats_out
         and "semantic_embeddings: 0" in stats_out
@@ -60,7 +63,7 @@ def test_cli_purge_db_stats_vacuum_and_doctor(tmp_path, capsys):
     assert main(["--config", str(cfg_path), "doctor"]) == 0
     doc_out = capsys.readouterr().out
     assert "[OK] Configuración" in doc_out
-    assert "[OK] Base de datos: v8" in doc_out
+    assert "[OK] Base de datos: v9" in doc_out
     assert "proyecto" not in doc_out
 
 

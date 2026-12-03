@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import threading
 import time
 from ctypes import wintypes
 from dataclasses import dataclass
 from typing import Protocol
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -202,13 +205,14 @@ class Win32Probe:
                     )
                 )
             except Exception:
-                pass
+                failures[0] += 1
             return True
 
-        try:
-            self._win32gui.EnumWindows(_cb, None)
-        except Exception:
-            pass
+        failures = [0]
+        # Errors propagate: callers treat a failed enumeration as "unknown" and fail closed.
+        self._win32gui.EnumWindows(_cb, None)
+        if failures[0]:
+            log.debug("visible_windows: %d windows could not be inspected", failures[0])
         return windows
 
     def idle_seconds(self) -> float:

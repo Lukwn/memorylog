@@ -343,11 +343,32 @@ def whisper_transcriber(
     return transcribe
 
 
-def drain(spool: Spool, transcribe: Transcriber) -> int:
-    """Transcribe every pending chunk once. Returns how many were processed."""
+MAX_CHUNK_ATTEMPTS = 3
+# Exit codes the daemon's supervisor understands (see AudioService._reap_worker).
+WORKER_EXIT_NO_MODEL = 3
+WORKER_EXIT_MODEL_LOAD = 4
+
+
+class ModelLoadError(RuntimeError):
+    """The transcription model (or its runtime) could not be loaded."""
+
+
+def drain(spool: Spool, transcribe: Transcriber, max_attempts: int = MAX_CHUNK_ATTEMPTS) -> int:
+    """Transcribe every pending chunk once. Returns how many were processed.
+
+    A chunk that fails (Python error) or crashed the worker (native error, counted
+    through the spool's attempt file) `max_attempts` times gets an empty result, so
+    one bad chunk can neither block the queue nor crash-loop the worker.
+    """
     done = 0
     accepts_meta = getattr(transcribe, "accepts_meta", False)
     for key in spool.pending_keys():
+        attempts = spool.begin_attempt(key)
+        if attempts > max_attempts:
+            log.error("chunk skipped after %d failed attempts", attempts - 1)
+            spool.write_result(ChunkResult(key, None, None, 0.0, []))
+            spool.end_attempt(key)
+            continue
         try:
             samples = spool.read_samples(key)
             t0 = time.perf_counter()
@@ -358,6 +379,7 @@ def drain(spool: Spool, transcribe: Transcriber) -> int:
                 result = transcribe(samples)
             result.key = key
             spool.write_result(result)
+            spool.end_attempt(key)
             done += 1
             log.info(
                 "chunk transcribed: %.1fs audio in %.1fs, %d segments",
@@ -366,9 +388,16 @@ def drain(spool: Spool, transcribe: Transcriber) -> int:
                 len(result.segments),
             )
         except Exception as exc:
-            log.error("transcription failed for a chunk: %s", describe_error(exc))
-            # Leave an empty result so a broken chunk is not retried forever.
-            spool.write_result(ChunkResult(key, None, None, 0.0, []))
+            log.error(
+                "transcription failed for a chunk (attempt %d/%d): %s",
+                attempts,
+                max_attempts,
+                describe_error(exc),
+            )
+            if attempts >= max_attempts:
+                # Leave an empty result so a broken chunk is not retried forever.
+                spool.write_result(ChunkResult(key, None, None, 0.0, []))
+                spool.end_attempt(key)
     return done
 
 
@@ -440,7 +469,11 @@ def run_worker(
             if spool.pending_count():
                 if transcribe is None:
                     t0 = time.perf_counter()
-                    transcribe = transcriber_factory()
+                    try:
+                        transcribe = transcriber_factory()
+                    except Exception as exc:
+                        log.error("could not load the transcription model: %s", describe_error(exc))
+                        raise ModelLoadError(type(exc).__name__) from exc
                     log.info("model loaded in %.1fs", time.perf_counter() - t0)
                 total += drain(spool, transcribe)
                 idle_since = time.monotonic()

@@ -17,13 +17,47 @@ async function api(path, options = {}) {
   return { status: res.status, body };
 }
 
+const NATIVE_INTERACTIVE = new Set(["a", "button", "input", "select", "textarea", "summary"]);
+
+document.addEventListener("keydown", (ev) => {
+  const t = ev.target;
+  if (!(t instanceof HTMLElement) || t.dataset.kbdClick !== "1") return;
+  if (ev.key === "Enter" || ev.key === " ") {
+    ev.preventDefault();
+    t.click();
+  }
+});
+
+/** Page-level loading / error line at the top of <main>; empty message removes it. */
+function setLoadStatus(message, isError = false) {
+  let node = document.getElementById("load-status");
+  if (!message) {
+    if (node) node.remove();
+    return;
+  }
+  if (!node) {
+    node = el("p", { id: "load-status" });
+    document.querySelector("main").prepend(node);
+  }
+  node.className = isError ? "load-error" : "loading";
+  node.setAttribute("role", isError ? "alert" : "status");
+  node.textContent = message;
+}
+
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") node.className = v;
     else if (k === "text") node.textContent = v;
-    else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+    else if (k.startsWith("on")) {
+      node.addEventListener(k.slice(2), v);
+      // Clickable rows/cards are reachable with Tab and activated with Enter/Space.
+      if (k === "onclick" && !NATIVE_INTERACTIVE.has(tag)) {
+        node.tabIndex = 0;
+        node.dataset.kbdClick = "1";
+      }
+    }
     else node.setAttribute(k, v === true ? "" : v);
   }
   for (const c of children.flat()) {
@@ -366,6 +400,7 @@ function stopActiveClip() {
   }
   if (activeClipBtn) {
     activeClipBtn.textContent = "▶";
+    activeClipBtn.setAttribute("aria-label", "Escuchar fragmento de voz");
     activeClipBtn.classList.remove("playing");
     activeClipBtn = null;
   }
@@ -377,6 +412,7 @@ function makeClipButton(clipId) {
     type: "button",
     class: "clip-btn",
     title: "Escuchar fragmento de voz",
+    "aria-label": "Escuchar fragmento de voz",
     text: "▶",
   });
   btn.addEventListener("click", (ev) => {
@@ -390,6 +426,7 @@ function makeClipButton(clipId) {
     activeAudio = audio;
     activeClipBtn = btn;
     btn.textContent = "⏹";
+    btn.setAttribute("aria-label", "Detener fragmento de voz");
     btn.classList.add("playing");
     const reset = () => {
       if (activeClipBtn === btn) stopActiveClip();

@@ -1,9 +1,9 @@
-"""Local web UI (FastAPI). Read-only on the database; only writes config.toml."""
+"""Local web UI (FastAPI). Reads the DB; narrow validated writes only (config.toml, meeting
+title/notes, voice labels, privacy purge)."""
 
 from __future__ import annotations
 
 import functools
-import inspect
 import io
 import logging
 import os
@@ -19,7 +19,8 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
+from starlette.concurrency import run_in_threadpool
 from tomlkit.exceptions import TOMLKitError
 
 from memorylog.audio import speakers as spk_audio
@@ -31,6 +32,7 @@ from memorylog.db import queries as db_queries
 from memorylog.db import speakers as spk_db
 from memorylog.db.queries import Reader
 from memorylog.db.schema import connect as connect_db
+from memorylog.health import describe_status, read_status
 from memorylog.logging_setup import describe_error
 from memorylog.mcp_server import _fts_query
 from memorylog.timeline import (
@@ -48,7 +50,28 @@ from memorylog.ui import launcher, security, settings_io
 log = logging.getLogger(__name__)
 
 HERE = Path(__file__).parent
-KINDS = {"all": None, "title": ("title",), "audio": ("audio",), "ocr": ("ocr",)}
+PURGE_CONFIRM_WORD = "BORRAR"
+_MAX_WAV_BYTES = 20 * 1024 * 1024
+
+
+class PurgeRequest(BaseModel):
+    start: str | None = None
+    end: str | None = None
+    process: str | None = None
+    pattern: str | None = None
+    apply: bool = False
+    confirm: str | None = None
+
+
+# Same vocabulary as the MCP `search` tool ('screen' is the MCP name for OCR text).
+KINDS = {
+    "all": None,
+    "title": ("title",),
+    "audio": ("audio",),
+    "ocr": ("ocr",),
+    "screen": ("ocr",),
+    "meeting": ("meeting",),
+}
 # Measured real-time factors (cpu/int8, beam_size=5) by model and CPU thread count,
 # including i7-1355U benchmarks (small / medium / large-v3-turbo); used only for status ETA.
 RTF_BY_MODEL: dict[str, dict[int, float]] = {
@@ -403,6 +426,27 @@ def day_bins(sessions, day_start: int, bin_ms: int) -> list[list]:
     return out
 
 
+class _TtlValue:
+    """Thread-safe value recomputed at most every `ttl_s` seconds (or when `key` changes)."""
+
+    def __init__(self, ttl_s: float, fn):
+        self._ttl = ttl_s
+        self._fn = fn
+        self._lock = threading.Lock()
+        self._at: float | None = None
+        self._key = None
+        self._value = None
+
+    def get(self, key=None):
+        with self._lock:
+            now = time.monotonic()
+            if self._at is None or key != self._key or now - self._at >= self._ttl:
+                self._value = self._fn()
+                self._at = now
+                self._key = key
+            return self._value
+
+
 def worker_running() -> bool:
     import psutil
 
@@ -451,6 +495,21 @@ def create_app(
 
     def current_settings() -> Settings:
         return app.state.settings
+
+    def _detect_meeting_app():
+        from memorylog.audio.meeting import MeetingDetector
+
+        try:
+            return MeetingDetector(current_settings().audio).detect()
+        except Exception as exc:
+            log.debug("meeting detection failed: %s", describe_error(exc))
+            return None
+
+    # /api/processing is polled every few seconds by the status page: walking the data
+    # dir, enumerating processes and probing audio sessions are cached briefly.
+    disk_cache = _TtlValue(60.0, lambda: disk_usage(paths))
+    worker_cache = _TtlValue(5.0, lambda: worker_running())
+    meeting_cache = _TtlValue(10.0, _detect_meeting_app)
 
     def _semantic_embedder():
         live = current_settings()
@@ -525,6 +584,64 @@ def create_app(
     def speakers_page(request: Request):
         return page(request, "speakers.html")
 
+    @app.get("/privacy")
+    def privacy_page(request: Request):
+        return page(request, "privacy.html")
+
+    @app.post("/api/privacy/purge")
+    def api_privacy_purge(req: PurgeRequest):
+        """Dry-run (default) or apply a filtered purge; sync def = runs in the threadpool."""
+        import re
+
+        from memorylog.db.store import Store
+        from memorylog.export_md import refresh_exports
+
+        try:
+            start_ms = parse_time(req.start) if req.start else None
+            end_ms = parse_time(req.end, is_end=True) if req.end else None
+        except ValueError:
+            raise HTTPException(400, "Fecha no válida") from None
+        if req.apply and (req.confirm or "").strip() != PURGE_CONFIRM_WORD:
+            raise HTTPException(400, f"Escribe {PURGE_CONFIRM_WORD} para confirmar el borrado.")
+        if not paths.db.exists():
+            raise HTTPException(503, "Aún no hay datos: arranca el colector.")
+        store = Store(paths.db)
+        try:
+            summary = store.purge(
+                start_ms=start_ms,
+                end_ms=end_ms,
+                process=req.process,
+                pattern=req.pattern,
+                dry_run=not req.apply,
+                data_root=paths.root,
+            )
+        except re.error:
+            raise HTTPException(400, "Expresión regular no válida.") from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None  # Spanish messages from Store.purge
+        finally:
+            store.close()
+        rewritten = 0
+        if req.apply:
+            live = current_settings()
+            rewritten = refresh_exports(paths.db, live.export_dir, summary.days, live.timeline)
+            log.info(
+                "privacy purge applied from the ui: %d rows, %d files",
+                summary.total_rows,
+                summary.files_removed,
+            )
+        return {
+            "dry_run": summary.dry_run,
+            "sessions": summary.sessions,
+            "screenshots": summary.screenshots,
+            "audio_segments": summary.audio_segments,
+            "meetings": summary.meetings,
+            "fts_rows": summary.fts_rows,
+            "files_removed": summary.files_removed,
+            "days": [d.isoformat() for d in summary.days],
+            "markdown_rewritten": rewritten,
+        }
+
     @app.get("/api/processing")
     def api_processing():
         now = now_ms()
@@ -577,12 +694,7 @@ def create_app(
         if active_meetings:
             meeting_app = active_meetings[-1].get("service") or active_meetings[-1]["app"]
         if meeting_app is None and audio_cfg.capture_mic and audio_cfg.mic_mode == "meetings":
-            try:
-                from memorylog.audio.meeting import MeetingDetector
-
-                meeting_app = MeetingDetector(audio_cfg).detect()
-            except Exception as exc:
-                log.debug("meeting detection failed: %s", describe_error(exc))
+            meeting_app = meeting_cache.get(key=id(audio_cfg))
         return {
             "now": now,
             "collector": collector,
@@ -601,7 +713,7 @@ def create_app(
                 "threads": audio_cfg.cpu_threads,
                 "mic_mode": audio_cfg.mic_mode if audio_cfg.capture_mic else "off",
                 "meeting_app": meeting_app,
-                "worker_running": worker_running(),
+                "worker_running": worker_cache.get(),
                 **spool,
                 "eta_seconds": round(spool["pending_seconds"] * rtf),
                 **audio_db,
@@ -615,7 +727,16 @@ def create_app(
                 ),
                 "speaker_count": speaker_count,
             },
-            "disk": disk_usage(paths),
+            "disk": disk_cache.get(),
+            "daemon": _daemon_health(),
+        }
+
+    def _daemon_health() -> dict:
+        st = read_status(paths.root)
+        return {
+            "known": st is not None,
+            "stale": bool(st and st.get("stale")),
+            "lines": describe_status(st),
         }
 
     @app.get("/api/day")
@@ -1188,30 +1309,20 @@ def create_app(
             scores = {_hit_sem_key(h): sc for h, sc in sem_hits}
             r = reader()
             try:
-                sig = inspect.signature(r.search).parameters
-                kwargs_h: dict = {"kinds": KINDS[kind]}
-                if (
-                    app_filter
-                    and "app" in sig
-                    and ("." in app_filter or app_filter in ("mic", "micrófono", "microfono"))
-                ):
-                    kwargs_h["app"] = app_filter
-                if speaker_filter and "speaker" in sig:
-                    kwargs_h["speaker"] = speaker_filter
-                if "sort" in sig:
-                    kwargs_h["sort"] = "relevance"
                 fts_hits = r.search(
-                    _fts_query(q), start_ts, end_ts, limit=offset + page_limit + 1, **kwargs_h
+                    _fts_query(q),
+                    start_ts,
+                    end_ts,
+                    limit=offset + page_limit + 1,
+                    kinds=KINDS[kind],
+                    app=app_filter,
+                    speaker=speaker_filter,
+                    sort="relevance",
                 )
             except sqlite3.OperationalError:
                 fts_hits = []
             finally:
                 r.close()
-            if app_filter and "app" not in kwargs_h:
-                fts_hits = [h for h in fts_hits if app_filter in (_hit_who(h) or "").lower()]
-            if speaker_filter and "speaker" not in sig:
-                spk_low = speaker_filter.lower()
-                fts_hits = [h for h in fts_hits if (_hit_who(h) or "").lower() == spk_low]
             merged = search_semantic.hybrid_merge(fts_hits, sem_hits, limit=offset + page_limit + 1)
             if offset:
                 merged = merged[offset:]
@@ -1232,35 +1343,26 @@ def create_app(
 
         r = reader()
         try:
-            sig = inspect.signature(r.search).parameters
-            exact_sql_app = bool(
-                app_filter
-                and "app" in sig
-                and ("." in app_filter or app_filter in ("mic", "micrófono", "microfono"))
-            )
             fetch_limit = (
                 page_limit + 1 if (sort == "recent" and offset == 0) else offset + page_limit + 1
             )
-            if app_filter and not exact_sql_app:
-                fetch_limit = min(1000, max(fetch_limit * 4, 400))
-            kwargs: dict = {"kinds": KINDS[kind]}
-            if exact_sql_app:
-                kwargs["app"] = app_filter
-            if speaker_filter and "speaker" in sig:
-                kwargs["speaker"] = speaker_filter
-            if "sort" in sig:
-                kwargs["sort"] = sort
-            hits = r.search(_fts_query(q), start_ts, eff_end, limit=fetch_limit, **kwargs)
+            # The app filter runs in SQL (substring, like MCP and semantic search):
+            # no more fetching 1000 rows to filter them in Python.
+            hits = r.search(
+                _fts_query(q),
+                start_ts,
+                eff_end,
+                limit=fetch_limit,
+                kinds=KINDS[kind],
+                app=app_filter,
+                speaker=speaker_filter,
+                sort=sort,
+            )
         except sqlite3.OperationalError:
             raise HTTPException(400, "Consulta no válida") from None
         finally:
             r.close()
 
-        if app_filter and not exact_sql_app:
-            hits = [h for h in hits if app_filter in (_hit_who(h) or "").lower()]
-        if speaker_filter and "speaker" not in sig:
-            spk_low = speaker_filter.lower()
-            hits = [h for h in hits if (_hit_who(h) or "").lower() == spk_low]
         if sort == "recent" and after_ts is not None:
             hits = [h for h in hits if h.ts < after_ts]
 
@@ -1509,7 +1611,8 @@ def create_app(
 
         live = current_settings()
         try:
-            res = spk_db.assign_segments(
+            res = await run_in_threadpool(
+                spk_db.assign_segments,
                 paths.db,
                 seg_ids,
                 speaker_id=speaker_id,
@@ -1547,7 +1650,8 @@ def create_app(
         except (ValueError, TypeError, OverflowError):
             raise HTTPException(400, "Fecha no válida") from None
         live = current_settings()
-        updated = spk_db.reidentify_segments(
+        updated = await run_in_threadpool(
+            spk_db.reidentify_segments,
             paths.db,
             start_ts=start_ms,
             end_ts=end_ms,
@@ -1573,34 +1677,42 @@ def create_app(
                 },
                 status_code=409,
             )
+        declared = request.headers.get("content-length")
+        if declared and declared.isdigit() and int(declared) > _MAX_WAV_BYTES:
+            raise HTTPException(413, "El archivo WAV supera el límite de 20 MB")
         raw = await request.body()
         if not raw:
             raise HTTPException(400, "Archivo WAV vacío")
-        if len(raw) > 20 * 1024 * 1024:
+        if len(raw) > _MAX_WAV_BYTES:
             raise HTTPException(413, "El archivo WAV supera el límite de 20 MB")
-        try:
-            samples = spk_audio.read_wav_bytes_16k(raw)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
 
-        from memorylog.audio.worker import _VAD_PARAMS, _collect_speech, _silero_vad
+        def _enroll():
+            # VAD + ONNX embedding take seconds: run them off the event loop.
+            try:
+                samples = spk_audio.read_wav_bytes_16k(raw)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
 
-        speech = _silero_vad(samples, _VAD_PARAMS["system"])
-        clean = _collect_speech(samples, speech) if speech else samples
-        embedder = spk_audio.OnnxSpeakerEmbedder(
-            spk_audio.speaker_model_path(paths.models, live.speakers.model),
-            cpu_threads=live.audio.cpu_threads,
-        )
-        vec = embedder.embed(clean)
-        if vec is None:
-            raise HTTPException(400, "No se detectó suficiente voz útil en el WAV.")
-        dur_ms = int(round(clean.size * 1000 / 16000))
-        try:
-            sp = spk_db.enroll_embedding(
-                paths.db, name, vec, duration_ms=dur_ms, model=live.speakers.model
+            from memorylog.audio.worker import _VAD_PARAMS, _collect_speech, _silero_vad
+
+            speech = _silero_vad(samples, _VAD_PARAMS["system"])
+            clean = _collect_speech(samples, speech) if speech else samples
+            embedder = spk_audio.OnnxSpeakerEmbedder(
+                spk_audio.speaker_model_path(paths.models, live.speakers.model),
+                cpu_threads=live.audio.cpu_threads,
             )
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from None
+            vec = embedder.embed(clean)
+            if vec is None:
+                raise HTTPException(400, "No se detectó suficiente voz útil en el WAV.")
+            dur_ms = int(round(clean.size * 1000 / 16000))
+            try:
+                return spk_db.enroll_embedding(
+                    paths.db, name, vec, duration_ms=dur_ms, model=live.speakers.model
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from None
+
+        sp = await run_in_threadpool(_enroll)
         return {
             "ok": True,
             "speaker": {
@@ -1733,10 +1845,11 @@ def bind_socket(port: int) -> socket.socket:
 def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> int:
     import uvicorn
 
-    from memorylog.logging_setup import setup_logging
+    from memorylog.logging_setup import install_excepthooks, setup_logging
 
     paths = settings.paths
     setup_logging(paths.logs, "ui.log")
+    install_excepthooks()
     existing = launcher.live_state(paths.root)
     if existing is not None:
         if open_browser:

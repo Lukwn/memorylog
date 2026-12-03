@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Privacidad{% endblock %}
+{% block content %}
+<p class="muted">
+  Borra de forma definitiva lo grabado que coincida con los filtros: sesiones de ventana,
+  capturas (y sus imágenes), texto OCR, audio transcrito, reuniones, índices de búsqueda y
+  vectores semánticos. Los Markdown diarios ya exportados se regeneran sin esos datos.
+  Primero se simula: nada se borra hasta que lo confirmas.
+</p>
+<form id="purge-form" class="purge-form">
+  <label for="purge-from">Desde</label>
+  <input id="purge-from" type="datetime-local" step="60">
+  <label for="purge-to">Hasta</label>
+  <input id="purge-to" type="datetime-local" step="60">
+  <label for="purge-process">Aplicación (ejecutable)</label>
+  <input id="purge-process" type="text" placeholder="chrome.exe" autocomplete="off">
+  <label for="purge-pattern">Patrón (expresión regular sobre títulos, OCR y audio)</label>
+  <input id="purge-pattern" type="text" placeholder="(?i)banco|nómina" autocomplete="off">
+  <div class="actions">
+    <button type="submit" id="purge-preview">Simular</button>
+  </div>
+</form>
+<section id="purge-result" class="card" hidden aria-live="polite">
+  <h2 id="purge-title">Resultado</h2>
+  <dl id="purge-list"></dl>
+  <div id="purge-confirm" hidden>
+    <label for="purge-confirm-text">Escribe <strong>BORRAR</strong> para confirmar (no se puede deshacer)</label>
+    <input id="purge-confirm-text" type="text" autocomplete="off">
+    <button type="button" id="purge-apply" class="danger" disabled>Borrar definitivamente</button>
+  </div>
+</section>
+<p id="purge-error" class="error" role="alert" hidden></p>
+{% endblock %}
+{% block scripts %}<script src="/static/privacy.js"></script>{% endblock %}

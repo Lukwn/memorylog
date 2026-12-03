@@ -2,6 +2,7 @@
 
 const DAY_NAMES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"];
 // Locked time and gaps are not drawn (they would paint whole nights grey).
+const STATE_NAMES = { idle: "inactivo", locked: "bloqueado", paused: "en pausa", excluded: "app excluida" };
 const STATE_KEYS = { idle: "--idle", locked: null, paused: "--paused", excluded: "--excluded", gap: null };
 const LEFT = 150;
 const RIGHT = 190;
@@ -23,7 +24,15 @@ function shiftWeek(n) {
 }
 
 async function load() {
-  const { body } = await api(`/api/week?start=${start}`);
+  setLoadStatus("Cargando…");
+  let body;
+  try {
+    ({ body } = await api(`/api/week?start=${start}`));
+  } catch (e) {
+    setLoadStatus(`No se pudo cargar la semana: ${e.message}`, true);
+    return;
+  }
+  setLoadStatus("");
   data = body;
   history.replaceState(null, "", `/week?start=${data.monday}`);
   render();
@@ -115,7 +124,7 @@ function render() {
       const fill = isState ? cssVar(STATE_KEYS[key]) : appColor(key, colors);
       const r = svgEl("rect", { x: Math.max(LEFT, x1), y: y + 4, width: Math.max(0.6, Math.min(x2, LEFT + plotW) - Math.max(LEFT, x1)), height: ROW_H - 8, fill });
       r.setAttribute("data-tip", tips.length);
-      tips.push(`${hhmm(t1)} · ${isState ? key : prettyApp(key)}`);
+      tips.push(`${hhmm(t1)} · ${isState ? STATE_NAMES[key] || key : prettyApp(key)}`);
       row.append(r);
     }
     for (const m of d.meetings) {

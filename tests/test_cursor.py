@@ -185,7 +185,7 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
         (old_id, T0),
     )
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 8
+    assert migrate(conn) == SCHEMA_VERSION == 9
     indexes = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
     }
@@ -260,7 +260,7 @@ def test_schema_v5_to_v6_idempotent_and_meeting_meta(tmp_path):
     # Pre-add one column to ensure _migrate_v6 is truly idempotent via PRAGMA table_info.
     conn.execute("ALTER TABLE meetings ADD COLUMN service TEXT")
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 8
+    assert migrate(conn) == SCHEMA_VERSION == 9
     _migrate_v6(conn)  # calling again is a safe no-op
     cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
     assert {"service", "title", "notes"} <= cols
@@ -306,7 +306,7 @@ def test_schema_v6_to_v7_idempotent(tmp_path):
     # Pre-add one column to verify _migrate_v7 is idempotent via PRAGMA table_info.
     conn.execute("ALTER TABLE audio_segments ADD COLUMN speaker_confidence REAL")
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 8
+    assert migrate(conn) == SCHEMA_VERSION == 9
     _migrate_v7(conn)  # calling again is a safe no-op
     _migrate_v8(conn)  # calling again is a safe no-op
     cols = {r[1] for r in conn.execute("PRAGMA table_info(audio_segments)").fetchall()}

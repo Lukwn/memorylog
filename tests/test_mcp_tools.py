@@ -131,6 +131,7 @@ EXPECTED_TOOLS = [
     "get_meetings",
     "get_pending",
     "get_screen_text",
+    "get_screenshot",
     "get_screenshot_ocr",
     "get_speakers",
     "get_stats",
@@ -395,3 +396,50 @@ def test_meetings_mcp_shows_service_title_and_notes(store):
     tr = t.get_meeting_transcript(m)
     assert "Google Meet · chrome — Retrospectiva" in tr
     assert "Notas: Mejorar tiempos de despliegue" in tr
+
+
+def test_recent_meetings_and_speaker_filter(store):
+    m1 = store.open_meeting(T0, "Teams")
+    store.touch_meeting(m1, T0 + 20 * MIN, closed=True)
+    m2 = store.open_meeting(T0 + 30 * MIN, "Zoom")
+    store.touch_meeting(m2, T0 + 40 * MIN, closed=True)
+    store.add_audio_segments(
+        "k1",
+        "system",
+        "ms-teams.exe",
+        "es",
+        [(T0 + 1 * MIN, T0 + 2 * MIN, "Lo que dice el resto del equipo.", 0.9)],
+    )
+    store.add_audio_segments(
+        "k2", "mic", None, "es", [(T0 + 3 * MIN, T0 + 4 * MIN, "Esto lo digo yo.", 0.9)]
+    )
+    t = tools_for(store)
+    recent = t.get_meetings(limit=1)
+    assert "Últimas 1 reunión" in recent and f"#{m2}" in recent and f"#{m1}" not in recent
+    assert f"#{m1}" in t.get_meetings(limit=5)
+
+    mine = t.get_meeting_transcript(m1, speaker="Tú")
+    assert "Esto lo digo yo." in mine and "resto del equipo" not in mine
+    assert "Sin intervenciones de 'Nadie'" in t.get_meeting_transcript(m1, speaker="Nadie")
+
+
+def test_get_screenshot_returns_downscaled_jpeg(store, tmp_path):
+    from PIL import Image
+
+    sid = store.open_session(T0, Activity("active", "code.exe", None, "editor"))
+    rel = "screenshots/2026-09-30/x.jpg"
+    path = store.db_path.parent / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (3000, 1500), (10, 20, 30)).save(path, "JPEG")
+    shot = store.add_screenshot(T0 + MIN, 1, rel, "0" * 16, sid)
+    t = tools_for(store)
+    head, data = t.get_screenshot(shot)
+    assert f"Captura #{shot}" in head and data is not None
+    from io import BytesIO
+
+    with Image.open(BytesIO(data)) as img:
+        assert max(img.size) == 1280
+    path.unlink()
+    head, data = t.get_screenshot(shot)
+    assert data is None and "ya no existe" in head
+    assert t.get_screenshot(999)[1] is None

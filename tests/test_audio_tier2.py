@@ -370,6 +370,74 @@ def test_service_watchdog_restarts_stalled_worker(tmp_path):
     assert svc.spool.pending_keys() == [k2]
 
 
+def test_service_backs_off_and_notifies_on_crashing_worker(tmp_path):
+    now = {"t": 1000.0}
+    spawned: list[_FakeProc] = []
+    notices: list[str] = []
+
+    def fake_spawn(cfg_path, *, cpu_threads=None, cpu_affinity=None):
+        p = _FakeProc(cpu_threads, cpu_affinity)
+        spawned.append(p)
+        return p
+
+    settings = _make_settings(tmp_path)
+    svc = AudioService(
+        settings,
+        None,
+        tmp_path / "config.toml",
+        allowed=lambda _: True,
+        notify=notices.append,
+        power_status_fn=lambda: PowerStatus(True, 100, False),
+        spawn_worker_fn=fake_spawn,
+        clock=lambda: now["t"],
+    )
+    _put_pending(svc.spool, T0)
+
+    svc._supervise_once()
+    assert len(spawned) == 1
+    expected_delays = [60.0, 120.0, 240.0]
+    for i, delay in enumerate(expected_delays, start=1):
+        spawned[-1].returncode = 4  # model failed to load
+        svc._supervise_once()
+        assert svc.worker_failures == i and svc.last_exit_code == 4
+        assert "transcriptor con errores" in svc.status
+        now["t"] += delay - 1
+        svc._supervise_once()
+        assert len(spawned) == i  # still backing off
+        now["t"] += 1
+        svc._supervise_once()
+        assert len(spawned) == i + 1
+    assert len(notices) == 1 and "no puede cargar el modelo" in notices[0]
+
+    spawned[-1].returncode = 0  # a clean exit resets the streak
+    now["t"] += 10
+    svc._supervise_once()
+    health = svc.health()
+    assert health["worker_failures"] == 0 and health["worker_failures_total"] == 3
+    assert health["worker_starts"] == 5  # pending audio: respawned right away
+
+
+def test_service_counts_and_reports_dropped_chunks(tmp_path):
+    notices: list[str] = []
+    settings = _make_settings(tmp_path)
+    svc = AudioService(
+        settings,
+        None,
+        tmp_path / "config.toml",
+        allowed=lambda _: True,
+        notify=notices.append,
+        power_status_fn=lambda: PowerStatus(True, 100, False),
+        spawn_worker_fn=lambda *a, **k: _FakeProc(),
+        clock=lambda: 1000.0,
+    )
+    svc.spool.enforce_cap = lambda max_mb: 2  # cap exceeded: two chunks dropped
+    svc._supervise_once()
+    svc._supervise_once()  # notified at most once per hour
+    assert svc.dropped_chunks == 4
+    assert svc.health()["dropped_chunks"] == 4
+    assert len(notices) == 1 and "max_spool_mb" in notices[0]
+
+
 # -- Pure-NumPy acoustic echo pre-filter --------------------------------------
 
 

@@ -113,6 +113,11 @@ class OcrWorker:
         self._wake = threading.Event()
         self._broken = False
 
+    @property
+    def broken(self) -> bool:
+        """True once the OCR engine could not be created (OCR stopped until restart)."""
+        return self._broken
+
     def submit(self, shot_id: int, monitor: int, image: Image.Image) -> None:
         """Called by the capture thread right after a screenshot is saved."""
         with self._queued_lock:

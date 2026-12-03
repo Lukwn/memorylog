@@ -4,6 +4,8 @@ For each chunk `<key>`:
   <key>.wav          16 kHz mono PCM16, written first
   <key>.json         metadata, written last (atomically): the chunk is complete
   <key>.result.json  transcription, written atomically by the worker
+  .attempts          worker bookkeeping: {key: attempts} for chunks being transcribed,
+                     so a chunk that keeps crashing the worker is skipped (quarantine)
 """
 
 from __future__ import annotations
@@ -58,10 +60,14 @@ def _write_atomic(path: Path, data: str) -> None:
     os.replace(tmp, path)
 
 
+_ATTEMPTS_FILE = ".attempts"
+
+
 class Spool:
     def __init__(self, root: Path) -> None:
         self.root = root
         root.mkdir(parents=True, exist_ok=True)
+        self.last_chunk_at: float | None = None  # wall-clock seconds of the last write_chunk
 
     def wav_path(self, key: str) -> Path:
         return self.root / f"{key}.wav"
@@ -77,6 +83,43 @@ class Spool:
             w.writeframes(pcm.tobytes())
         os.replace(tmp, wav)
         _write_atomic(self.root / f"{meta.key}.json", json.dumps(asdict(meta)))
+        self.last_chunk_at = time.time()
+
+    # -- attempt bookkeeping (worker side) -----------------------------------
+
+    def _read_attempts(self) -> dict[str, int]:
+        try:
+            data = json.loads((self.root / _ATTEMPTS_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): int(v) for k, v in data.items() if isinstance(v, int)}
+
+    def _write_attempts(self, data: dict[str, int]) -> None:
+        path = self.root / _ATTEMPTS_FILE
+        if data:
+            _write_atomic(path, json.dumps(data))
+        else:
+            path.unlink(missing_ok=True)
+
+    def begin_attempt(self, key: str) -> int:
+        """Record that the worker starts transcribing `key`; returns the attempt number.
+
+        Persisted before the work starts, so a native crash (which skips every
+        `except`) still counts when the respawned worker tries the chunk again.
+        """
+        data = self._read_attempts()
+        pending = set(self.pending_keys())
+        data = {k: v for k, v in data.items() if k in pending}
+        data[key] = data.get(key, 0) + 1
+        self._write_attempts(data)
+        return data[key]
+
+    def end_attempt(self, key: str) -> None:
+        data = self._read_attempts()
+        if data.pop(key, None) is not None:
+            self._write_attempts(data)
 
     def pending_keys(self) -> list[str]:
         """Complete chunks without a result yet, oldest first."""
