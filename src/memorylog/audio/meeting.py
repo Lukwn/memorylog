@@ -10,8 +10,10 @@ Meet, Zoom, Teams web...).
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,6 +26,8 @@ log = logging.getLogger(__name__)
 _CONSENT_KEY = (
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
 )
+_E_CAPTURE, _DEVICE_STATE_ACTIVE, _SESSION_STATE_ACTIVE = 1, 1, 1
+_wasapi_local = threading.local()
 
 
 def _own_executables() -> set[str]:
@@ -132,6 +136,96 @@ def mic_users_from_registry(
     return users
 
 
+def _exe_from_session_id(session_id: str | None) -> str | None:
+    """Extract lowercase executable name from a WASAPI session identifier string."""
+    if not session_id or "|" not in session_id:
+        return None
+    tail = session_id.split("|", 1)[1].split("%b", 1)[0].strip()
+    if not tail or tail.startswith("#"):
+        return None
+    low = tail.lower()
+    if not low.endswith(".exe"):
+        return None
+    return Path(low).name.lower()
+
+
+def mic_users_from_wasapi() -> list[str]:
+    """Executable names (lowercase) holding an active WASAPI eCapture session right now."""
+    import comtypes
+    import psutil
+    from pycaw.pycaw import AudioUtilities, IAudioSessionControl2, IAudioSessionManager2
+
+    enum = getattr(_wasapi_local, "enum", None)
+    if enum is None:
+        comtypes.CoInitialize()
+        enum = _wasapi_local.enum = AudioUtilities.GetDeviceEnumerator()
+
+    own = _own_executables()
+    my_pid = os.getpid()
+    seen: set[str] = set()
+    users: list[str] = []
+
+    collection = enum.EnumAudioEndpoints(_E_CAPTURE, _DEVICE_STATE_ACTIVE)
+    count = collection.GetCount()
+    for i in range(count):
+        try:
+            dev = collection.Item(i)
+            mgr = dev.Activate(
+                IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+            ).QueryInterface(IAudioSessionManager2)
+            sess_enum = mgr.GetSessionEnumerator()
+            sess_count = sess_enum.GetCount()
+        except Exception:
+            continue
+        for j in range(sess_count):
+            try:
+                ctl = sess_enum.GetSession(j).QueryInterface(IAudioSessionControl2)
+                if ctl.GetState() != _SESSION_STATE_ACTIVE:
+                    continue
+                pid = int(ctl.GetProcessId())
+                if pid <= 0 or pid == my_pid:
+                    continue
+                exe_name: str | None = None
+                exe_path: str | None = None
+                try:
+                    proc = psutil.Process(pid)
+                    exe_name = proc.name().lower()
+                    exe_path = proc.exe().lower()
+                except (psutil.Error, OSError):
+                    exe_name = None
+                if exe_path and exe_path in own:
+                    continue
+                if not exe_name:
+                    exe_name = _exe_from_session_id(ctl.GetSessionIdentifier())
+                if exe_name and exe_name not in seen:
+                    seen.add(exe_name)
+                    users.append(exe_name)
+            except Exception:
+                continue
+    return users
+
+
+def active_mic_users(
+    wasapi_fn: Callable[[], list[str]] = mic_users_from_wasapi,
+    registry_fn: Callable[[], list[str]] = mic_users_from_registry,
+) -> list[str]:
+    """Return active microphone user executables/packages from WASAPI and ConsentStore."""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for name, fn in (("wasapi", wasapi_fn), ("registry", registry_fn)):
+        try:
+            items = fn()
+        except Exception as exc:
+            log.debug("%s mic check failed: %s", name, describe_error(exc))
+            items = []
+        for item in items:
+            low = item.lower()
+            if low and low not in seen:
+                seen.add(low)
+                merged.append(low)
+    return merged
+
+
 def browser_window_titles(browsers: Iterable[str]) -> list[str]:
     """Visible top-level window titles of the given browser processes (in memory only)."""
     import psutil
@@ -196,7 +290,7 @@ class MeetingDetector:
     def __init__(
         self,
         cfg: AudioConfig,
-        mic_users: Callable[[], list[str]] = mic_users_from_registry,
+        mic_users: Callable[[], list[str]] = active_mic_users,
         window_titles: Callable[[Iterable[str]], list[str]] = browser_window_titles,
     ) -> None:
         self._apps = [a.lower() for a in cfg.meeting_apps]

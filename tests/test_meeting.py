@@ -182,3 +182,43 @@ def test_filter_alive_users_drops_crashed_ghost_apps():
         "chrome.exe",
         "msteams_8wekyb3d8bbwe",
     ]
+
+
+def test_exe_from_session_id():
+    from memorylog.audio.meeting import _exe_from_session_id
+
+    teams_id = (
+        r"{0.0.1.00000000}.{4b4a}|"
+        r"\Device\HarddiskVolume3\Program Files\WindowsApps\MSTeams_26304\ms-teams.exe%b{0000}"
+    )
+    discord_id = r"{0.0.1.00000000}.{4b4a}|C:\Users\u\AppData\Local\Discord\Discord.exe%b{0000}"
+    sys_id = r"{0.0.1.00000000}.{4b4a}|#%b{A9EF3FD9-4240-455E-A4D5-F2B3301887B2}"
+    assert _exe_from_session_id(teams_id) == "ms-teams.exe"
+    assert _exe_from_session_id(discord_id) == "discord.exe"
+    assert _exe_from_session_id(sys_id) is None
+    assert _exe_from_session_id(None) is None
+
+
+def test_active_mic_users_merges_sources_and_survives_failures():
+    from memorylog.audio.meeting import active_mic_users
+
+    assert active_mic_users(
+        wasapi_fn=lambda: ["ms-teams.exe", "Discord.exe"],
+        registry_fn=lambda: ["discord.exe", "chrome.exe"],
+    ) == ["ms-teams.exe", "discord.exe", "chrome.exe"]
+
+    def boom():
+        raise OSError("fail")
+
+    assert active_mic_users(wasapi_fn=boom, registry_fn=lambda: ["zoom.exe"]) == ["zoom.exe"]
+    assert active_mic_users(wasapi_fn=lambda: ["ms-teams.exe"], registry_fn=boom) == [
+        "ms-teams.exe"
+    ]
+
+
+def test_ms_teams_exe_matches_meeting_detector_and_label():
+    from memorylog.audio.meeting import meeting_label
+
+    d, _ = detector(["ms-teams.exe"])
+    assert d.detect() == "ms-teams.exe"
+    assert meeting_label("ms-teams.exe") == "Teams"
