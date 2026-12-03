@@ -7,6 +7,7 @@ from memorylog.db.speakers import enroll_embedding
 from memorylog.db.store import Store
 from memorylog.mcp_server import Tools
 from memorylog.search_semantic import (
+    calibrate_score,
     hybrid_merge,
     index_semantic_db,
     semantic_search,
@@ -60,6 +61,7 @@ def test_semantic_index_search_hybrid_and_purge(tmp_path):
         [
             (T0, T0 + 5000, "Tenemos mucha latencia de red ahora mismo", 0.9, carlos.id, 0.9, None),
             (T0 + 10_000, T0 + 15_000, "Vamos a asegurar el dragón rápido", 0.9, None, None, None),
+            (T0 + 16_000, T0 + 17_000, "Vale, vale", 0.9, None, None, None),
         ],
     )
     mid = store.open_meeting(T0 + MIN, "teams.exe", service="Teams")
@@ -75,7 +77,9 @@ def test_semantic_index_search_hybrid_and_purge(tmp_path):
     assert counts == {"audio": 2, "meeting": 1, "total": 3}
 
     st = semantic_stats(cfg.paths.db, emb.model_name)
-    assert st["indexed_audio"] == 2 and st["indexed_meetings"] == 1
+    assert st["indexed_audio"] == 2 and st["total_audio"] == 2 and st["indexed_meetings"] == 1
+    assert calibrate_score(0.76, "multilingual-e5-small") == 0.0
+    assert calibrate_score(0.834, "multilingual-e5-small") > 0.45
 
     # Query "timeout conexión" matches "latencia de red" even without keyword overlap!
     hits = semantic_search(cfg.paths.db, "timeout conexión", emb, min_score=0.5)

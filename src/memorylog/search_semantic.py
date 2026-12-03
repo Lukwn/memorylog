@@ -27,6 +27,8 @@ SEMANTIC_MODELS: dict[str, dict[str, object]] = {
         "dim": 384,
         "query_prefix": "query: ",
         "passage_prefix": "passage: ",
+        "score_floor": 0.768,
+        "score_ceil": 0.90,
         "size_mb": 135,
         "description": "E5 multilingüe pequeño (384-D, int8, ideal ES/EN)",
     },
@@ -37,13 +39,32 @@ SEMANTIC_MODELS: dict[str, dict[str, object]] = {
         "dim": 384,
         "query_prefix": "",
         "passage_prefix": "",
+        "score_floor": 0.0,
+        "score_ceil": 1.0,
         "size_mb": 113,
         "description": "MiniLM L12 multilingüe (384-D, int8, más ligero)",
     },
 }
 
-_MIN_AUDIO_CHARS = 10
+_MIN_AUDIO_CHARS = 25
+_MIN_AUDIO_WORDS = 4
 _MAX_SEQ_LEN = 256
+
+
+def _is_indexable_audio(text: str | None) -> bool:
+    clean = (text or "").strip()
+    return len(clean) >= _MIN_AUDIO_CHARS and len(clean.split()) >= _MIN_AUDIO_WORDS
+
+
+def calibrate_score(raw_cosine: float, model_name: str) -> float:
+    """Rescale model-specific raw cosine similarity into an intuitive [0, 1] range."""
+    spec = SEMANTIC_MODELS.get(model_name, {})
+    floor = float(spec.get("score_floor", 0.0))
+    ceil = float(spec.get("score_ceil", 1.0))
+    if ceil <= floor:
+        return max(0.0, min(1.0, raw_cosine))
+    scaled = (raw_cosine - floor) / (ceil - floor)
+    return max(0.0, min(1.0, scaled))
 
 
 class TextEmbedder(Protocol):
@@ -200,16 +221,14 @@ def semantic_stats(db_path: Path, model_name: str = DEFAULT_SEMANTIC_MODEL) -> d
     conn = connect(db_path, readonly=True)
     try:
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        total_audio = (
-            int(
-                conn.execute(
-                    "SELECT count(*) FROM audio_segments WHERE LENGTH(TRIM(transcript)) >= ?",
-                    (_MIN_AUDIO_CHARS,),
-                ).fetchone()[0]
-            )
-            if version >= 2
-            else 0
-        )
+        if version >= 2:
+            raw_audio = conn.execute(
+                "SELECT transcript FROM audio_segments WHERE LENGTH(TRIM(transcript)) >= ?",
+                (_MIN_AUDIO_CHARS,),
+            ).fetchall()
+            total_audio = sum(1 for r in raw_audio if _is_indexable_audio(r["transcript"]))
+        else:
+            total_audio = 0
         total_meetings = (
             int(
                 conn.execute(
@@ -267,17 +286,38 @@ def index_semantic_db(
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version < 8:
             raise RuntimeError("La base de datos aún no tiene esquema v8 (reinicia el colector).")
-        lim_sql = f" LIMIT {int(max_items)}" if max_items is not None and max_items > 0 else ""
+        stale_ids = [
+            int(r["ref_id"])
+            for r in conn.execute(
+                "SELECT se.ref_id, a.transcript FROM semantic_embeddings se"
+                " LEFT JOIN audio_segments a ON a.id = se.ref_id"
+                " WHERE se.kind = 'audio'"
+            ).fetchall()
+            if not _is_indexable_audio(r["transcript"])
+        ]
+        if stale_ids:
+            with conn:
+                for i in range(0, len(stale_ids), 500):
+                    batch_ids = stale_ids[i : i + 500]
+                    ph = ",".join("?" * len(batch_ids))
+                    conn.execute(
+                        "DELETE FROM semantic_embeddings"
+                        f" WHERE kind = 'audio' AND ref_id IN ({ph})",
+                        batch_ids,
+                    )
 
-        audio_rows = conn.execute(
+        raw_audio_rows = conn.execute(
             "SELECT a.id, a.start_ts, a.transcript"
             " FROM audio_segments a"
             " LEFT JOIN semantic_embeddings se"
             " ON se.kind = 'audio' AND se.ref_id = a.id AND se.model = ?"
             " WHERE se.ref_id IS NULL AND LENGTH(TRIM(a.transcript)) >= ?"
-            " ORDER BY a.start_ts DESC" + lim_sql,
+            " ORDER BY a.start_ts DESC",
             (embedder.model_name, _MIN_AUDIO_CHARS),
         ).fetchall()
+        audio_rows = [r for r in raw_audio_rows if _is_indexable_audio(r["transcript"])]
+        if max_items is not None and max_items > 0:
+            audio_rows = audio_rows[: int(max_items)]
 
         rem = None if max_items is None else max(0, int(max_items) - len(audio_rows))
         meet_rows: list[sqlite3.Row] = []
@@ -441,10 +481,12 @@ def semantic_search(
             return []
 
         mat = np.vstack(vecs)
-        scores = mat @ q_vec
-        matched = [
-            (idx, float(scores[idx])) for idx in range(len(valid_rows)) if scores[idx] >= min_score
-        ]
+        raw_scores = mat @ q_vec
+        matched = []
+        for idx in range(len(valid_rows)):
+            sc = calibrate_score(float(raw_scores[idx]), embedder.model_name)
+            if sc >= min_score:
+                matched.append((idx, sc))
         if not matched:
             return []
         matched.sort(key=lambda item: item[1], reverse=True)
