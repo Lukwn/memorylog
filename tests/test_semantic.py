@@ -137,3 +137,20 @@ def test_semantic_index_search_hybrid_and_purge(tmp_path):
     s2.close()
     st_after = semantic_stats(cfg.paths.db, emb.model_name)
     assert st_after["indexed_audio"] == 0 and st_after["indexed_meetings"] == 1
+
+
+def test_winrt_and_onnxruntime_coexist():
+    """Loading winrt OCR before onnxruntime must not crash due to bundled msvcp140.dll."""
+    import sys
+
+    if sys.platform != "win32":
+        import pytest
+
+        pytest.skip("Windows-only winrt/onnxruntime coexistence check")
+
+    import onnxruntime as ort
+
+    from memorylog.ocr.engine import available_languages
+
+    available_languages()
+    assert "CPUExecutionProvider" in ort.get_available_providers()
