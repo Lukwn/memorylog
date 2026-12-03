@@ -141,6 +141,45 @@ function renderDetail(detail) {
     shotsWrap.hidden = true;
   }
 
+  const partBox = document.getElementById("md-participants");
+  partBox.replaceChildren();
+  const participants = detail.participants || [];
+  if (participants.length) {
+    partBox.hidden = false;
+    for (const p of participants) {
+      const isMe = p.source === "mic";
+      const canLabel = !isMe && (p.has_embedding || p.speaker_id) && p.segment_ids && p.segment_ids.length;
+      const dot = el("span", { class: "dot" });
+      dot.style.background = isMe ? cssVar("--accent") : speakerColor(p.label);
+      const chip = el(
+        canLabel ? "button" : "span",
+        {
+          type: canLabel ? "button" : null,
+          class: `participant-chip${isMe ? " me" : ""}${p.cluster_id ? " unknown" : ""}`,
+          title: canLabel ? "Clic para identificar esta voz" : null,
+          onclick: canLabel
+            ? () => openSpeakerPicker({
+                segmentIds: p.segment_ids,
+                currentSpeaker: p.speaker_id ? p.label : null,
+                currentSpeakerId: p.speaker_id,
+                clusterLabel: p.cluster_id,
+                clusterSegmentIds: p.cluster_id ? p.segment_ids : [],
+                reidentifyRange: [m.start, m.end],
+                speakers: detail.speakers || [],
+                onSaved: () => selectMeeting(m.id),
+              })
+            : null,
+        },
+        dot,
+        `${p.label} · ${duration(p.speech_ms)}`,
+        canLabel ? el("span", { class: "muted", text: " ✎" }) : null,
+      );
+      partBox.append(chip);
+    }
+  } else {
+    partBox.hidden = true;
+  }
+
   const trBox = document.getElementById("md-transcript");
   trBox.replaceChildren();
   if (!detail.transcript.length) {
@@ -154,10 +193,31 @@ function renderDetail(detail) {
         class: "muted",
         text: s.time,
       });
+      const canLabel = !isMe && (s.has_embedding || s.speaker_id) && s.segment_ids && s.segment_ids.length;
+      const badge = canLabel
+        ? el("button", {
+            type: "button",
+            class: "speaker-badge-btn",
+            title: "Identificar o corregir persona",
+            onclick: () => openSpeakerPicker({
+              segmentIds: s.segment_ids,
+              currentSpeaker: s.speaker_id ? s.speaker : null,
+              currentSpeakerId: s.speaker_id,
+              clusterLabel: s.cluster_id,
+              clusterSegmentIds: s.cluster_segment_ids || [],
+              reidentifyRange: [m.start, m.end],
+              speakers: detail.speakers || [],
+              onSaved: () => selectMeeting(m.id),
+            }),
+          },
+            el("span", { class: "speaker-badge", text: `${s.speaker}${lang}` }),
+            el("span", { class: "muted", text: " ✎" }),
+          )
+        : el("span", { class: `speaker-badge${isMe ? " me" : ""}`, text: `${s.speaker}${lang}` });
       trBox.append(
         el("div", { class: `transcript-row${isMe ? " speaker-me" : " speaker-other"}` },
           el("div", { class: "transcript-meta" },
-            el("span", { class: `speaker-badge${isMe ? " me" : ""}`, text: `${s.speaker}${lang}` }),
+            badge,
             jump,
           ),
           el("p", { text: s.text }),

@@ -132,11 +132,16 @@ EXPECTED_TOOLS = [
     "get_pending",
     "get_screen_text",
     "get_screenshot_ocr",
+    "get_speakers",
     "get_stats",
     "get_status",
     "get_timeline",
+    "get_unidentified_voices",
+    "label_speaker",
     "mark_processed",
+    "rename_speaker",
     "search",
+    "update_meeting",
 ]
 
 

@@ -223,23 +223,142 @@ def test_settings_invalid_value_leaves_file_untouched(env):
     assert config.read_text(encoding="utf-8") == before
 
 
-def test_run_ui_binds_only_loopback(env, monkeypatch, tmp_path):
-    _, config, _ = env
-    settings = load_settings(config, create=False)
+def _run_ui_capture(settings, config, monkeypatch):
     seen = {}
 
-    def fake_run(self):
+    def fake_run(self, sockets=None):
         seen["host"] = self.config.host
-        seen["port"] = self.config.port
-        state = json.loads((settings.paths.root / "ui.json").read_text(encoding="utf-8"))
-        seen["state_port"] = state["port"]
+        seen["sock"] = sockets[0].getsockname()
+        seen["state"] = json.loads((settings.paths.root / "ui.json").read_text(encoding="utf-8"))
+        seen["app"] = self.config.app
 
     import uvicorn
 
     monkeypatch.setattr(uvicorn.Server, "run", fake_run)
     assert ui_server.run_ui(settings, config, open_browser=False) == 0
-    assert seen["host"] == "127.0.0.1" and seen["port"] == seen["state_port"]
+    return seen
+
+
+def test_run_ui_binds_only_loopback(env, monkeypatch, tmp_path):
+    import socket
+
+    _, config, _ = env
+    settings = load_settings(config, create=False)
+    with socket.socket() as busy:  # configured port taken -> falls back to a free port
+        busy.bind(("127.0.0.1", 0))
+        busy.listen()
+        taken = busy.getsockname()[1]
+        settings.ui.port = taken
+        seen = _run_ui_capture(settings, config, monkeypatch)
+    assert seen["host"] == "127.0.0.1" and seen["sock"][0] == "127.0.0.1"
+    port = seen["sock"][1]
+    assert port != taken and seen["state"]["port"] == port
+    assert seen["state"]["host"] == "memorylog.localhost"
     assert not (settings.paths.root / "ui.json").exists()
+
+    # The token persists across restarts, so a long-lived browser cookie stays valid
+    settings.ui.port = 0
+    again = _run_ui_capture(settings, config, monkeypatch)
+    assert again["state"]["token"] == seen["state"]["token"]
+    assert (settings.paths.root / launcher.SECRET_FILE).read_text().strip() == (
+        seen["state"]["token"]
+    )
+
+
+def test_ui_accepts_configured_host_name_and_sets_persistent_cookie(env):
+    _, config, _ = env
+    settings = load_settings(config, create=False)
+    hosts = launcher.allowed_hosts(80, "memorylog.local")
+    assert {"memorylog.local", "127.0.0.1", "localhost", "memorylog.local:80"} <= hosts
+    assert launcher.allowed_hosts(8765, "") == {"127.0.0.1:8765", "localhost:8765"}
+    app = ui_server.create_app(settings, config, TOKEN, CSRF, hosts)
+    client = TestClient(app, base_url="http://memorylog.local", follow_redirects=False)
+    r = client.get("/day?t=" + TOKEN)
+    assert r.status_code == 303
+    cookie = r.headers["set-cookie"].lower()
+    assert f"max-age={security.COOKIE_MAX_AGE_S}" in cookie
+    assert "httponly" in cookie and "samesite=strict" in cookie
+    assert client.get("/day").status_code == 200
+    assert client.get("/day", headers={"host": "memorylog.local:8080"}).status_code == 400
+    assert client.get("/day", headers={"host": "evil.local"}).status_code == 400
+
+
+def test_launcher_urls_and_csrf(monkeypatch):
+    state = {"port": 80, "token": "tok", "host": "memorylog.local"}
+    monkeypatch.setattr(launcher, "resolves_to_loopback", lambda name: True)
+    assert launcher.url(state) == "http://memorylog.local/?t=tok"
+    assert launcher.base_url({**state, "port": 8765}) == "http://memorylog.local:8765/"
+    monkeypatch.setattr(launcher, "resolves_to_loopback", lambda name: False)
+    assert launcher.url(state) == "http://127.0.0.1/?t=tok"
+    monkeypatch.undo()
+    assert launcher.is_localhost_name("Memorylog.LocalHost.")
+    assert not launcher.is_localhost_name("memorylog.local")
+    assert launcher.resolves_to_loopback("memorylog.localhost")  # no hosts entry needed
+    assert launcher.base_url({"port": 5000, "token": "t"}) == "http://127.0.0.1:5000/"
+    assert launcher.csrf_for("a") == launcher.csrf_for("a") != launcher.csrf_for("b")
+
+
+def test_ui_config_host_name_validation():
+    from memorylog.config import UiConfig
+
+    assert UiConfig(host_name=" MemoryLog.Local. ").host_name == "memorylog.local"
+    assert UiConfig(host_name="").host_name == ""
+    for bad in ("a b", "localhost", "-x.local", "x..y", "http://x"):
+        with pytest.raises(ValidationError):
+            UiConfig(host_name=bad)
+
+
+def test_ui_supervisor_keeps_ui_running_and_restarts_on_address_change(tmp_path):
+    from memorylog.config import Settings, StorageConfig
+
+    settings = Settings(storage=StorageConfig(data_dir=tmp_path))
+    now = [0.0]
+    starts, stops = [], []
+    running = [False]
+
+    def start(root, cfg):
+        starts.append(root)
+        if running[0]:
+            return False
+        running[0] = True
+        return True
+
+    def stop(root):
+        stops.append(root)
+        was, running[0] = running[0], False
+        return was
+
+    sup = launcher.UiSupervisor(
+        tmp_path / "c.toml", check_s=30, retry_s=60, start=start, stop=stop, clock=lambda: now[0]
+    )
+    sup.tick(settings, force=True)
+    assert running[0] and len(starts) == 1
+    now[0] = 10
+    sup.tick(settings)  # throttled by check_s
+    assert len(starts) == 1
+    running[0] = False  # UI died: restarted on the next check after retry_s
+    now[0] = 40
+    sup.tick(settings)
+    assert not running[0]
+    now[0] = 70
+    sup.tick(settings)
+    assert running[0] and len(starts) == 2
+
+    new = settings.model_copy(deep=True)
+    new.ui.port = 8765
+    sup.apply(settings, new)  # address changed -> stop + immediate restart
+    assert len(stops) == 1 and running[0]
+
+    off = new.model_copy(deep=True)
+    off.ui.always_on = False
+    sup.apply(new, off)
+    assert len(stops) == 2 and not running[0]
+    sup.tick(off, force=True)
+    assert not running[0]
+    sup.shutdown(off)
+    assert len(stops) == 2
+    sup.shutdown(new)
+    assert len(stops) == 3
 
 
 # --- Pure / non-anyio unit tests (run cleanly even in restricted sandboxes) ---
@@ -906,3 +1025,30 @@ def test_processing_http_includes_disk_and_active_meeting(env, monkeypatch):
     body = client.get("/api/processing").json()
     assert body["disk"]["total_bytes"] > 0
     assert body["collector"]["active_meetings"][0]["app"] == "Zoom"
+
+
+def test_favicon_matches_tray_icon_and_needs_no_cookie(env):
+    import io
+
+    from PIL import Image
+
+    from memorylog.collector.tray import make_icon
+
+    client, _, _ = env
+    ico = client.get("/favicon.ico")
+    assert ico.status_code == 200 and ico.headers["content-type"] == "image/x-icon"
+    assert ico.headers["cache-control"] == "public, max-age=86400"
+    assert ico.headers["content-security-policy"] == security.CSP
+    for state, (paused, meeting) in ui_server.ICON_STATES.items():
+        r = client.get(f"/icon/{state}.png")
+        assert r.status_code == 200 and r.headers["content-type"] == "image/png"
+        img = Image.open(io.BytesIO(r.content)).convert("RGBA")
+        assert img.getpixel((6, 32)) == make_icon(paused, meeting=meeting).getpixel((6, 32))
+    assert client.get("/icon/evil.png").status_code == 401  # only the known icons are public
+    assert client.get("/static/app.css").status_code == 401
+    assert client.get("/favicon.ico", headers={"host": "evil.example"}).status_code == 400
+    login(client)
+    assert client.get("/icon/evil.png").status_code == 404
+    page = client.get("/day").text
+    assert 'id="favicon"' in page and 'href="/icon/active.png"' in page
+    assert client.get("/api/status").json()["meeting_active"] is False

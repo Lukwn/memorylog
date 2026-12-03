@@ -11,10 +11,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from memorylog.db.schema import connect
-from memorylog.models import AudioSegmentRow, Meeting, MeetingRow, SessionRow
+from memorylog.models import AudioSegmentRow, Meeting, MeetingRow, SessionRow, SpeakerRow
 
 _SESSION_COLS = "id, start_ts, end_ts, state, process_name, exe_path, window_title, closed"
-_AUDIO_COLS = "id, start_ts, end_ts, source, source_process, transcript, language, confidence"
+_AUDIO_COLS_PLAIN = (
+    "a.id, a.start_ts, a.end_ts, a.source, a.source_process, a.transcript,"
+    " a.language, a.confidence, NULL AS speaker_id, NULL AS speaker_name,"
+    " NULL AS speaker_confidence, 0 AS speaker_manual, 0 AS has_embedding"
+)
+_AUDIO_COLS_V7 = (
+    "a.id, a.start_ts, a.end_ts, a.source, a.source_process, a.transcript,"
+    " a.language, a.confidence, a.speaker_id, sp.name AS speaker_name,"
+    " a.speaker_confidence, a.speaker_manual, (a.embedding IS NOT NULL) AS has_embedding"
+)
 _MEETING_TITLE_MAX = 200
 _MEETING_NOTES_MAX = 10_000
 
@@ -42,6 +51,11 @@ def _audio_row(r: sqlite3.Row) -> AudioSegmentRow:
         transcript=r["transcript"],
         language=r["language"],
         confidence=r["confidence"],
+        speaker_id=r["speaker_id"],
+        speaker_name=r["speaker_name"],
+        speaker_confidence=r["speaker_confidence"],
+        speaker_manual=bool(r["speaker_manual"]),
+        has_embedding=bool(r["has_embedding"]),
     )
 
 
@@ -103,9 +117,20 @@ class Reader:
         self._has_ocr = version >= 3
         self._has_meetings = version >= 4
         self._has_meeting_meta = version >= 6
+        self._has_speakers = version >= 7
 
     def close(self) -> None:
         self._conn.close()
+
+    @property
+    def _audio_cols(self) -> str:
+        return _AUDIO_COLS_V7 if self._has_speakers else _AUDIO_COLS_PLAIN
+
+    @property
+    def _audio_from(self) -> str:
+        if self._has_speakers:
+            return "audio_segments a LEFT JOIN speakers sp ON sp.id = a.speaker_id"
+        return "audio_segments a"
 
     @property
     def _meeting_cols(self) -> str:
@@ -204,6 +229,11 @@ class Reader:
             if self._has_meetings
             else 0
         )
+        spk_count = (
+            self._conn.execute("SELECT count(*) FROM speakers").fetchone()[0]
+            if self._has_speakers
+            else 0
+        )
         fts_count = self._conn.execute("SELECT count(*) FROM search_fts").fetchone()[0]
         cur_count = self._conn.execute("SELECT count(*) FROM cursors").fetchone()[0]
         earliest, latest = ws_row[1], ws_row[2]
@@ -221,6 +251,7 @@ class Reader:
             "screenshots": ss_count,
             "audio_segments": as_count,
             "meetings": m_count,
+            "speakers": spk_count,
             "search_fts": fts_count,
             "cursors": cur_count,
             "earliest_ts": earliest,
@@ -231,8 +262,8 @@ class Reader:
         if not self._has_audio:
             return []
         rows = self._conn.execute(
-            f"SELECT {_AUDIO_COLS} FROM audio_segments"
-            " WHERE start_ts < ? AND end_ts > ? ORDER BY start_ts, id",
+            f"SELECT {self._audio_cols} FROM {self._audio_from}"
+            " WHERE a.start_ts < ? AND a.end_ts > ? ORDER BY a.start_ts, a.id",
             (end_ts, start_ts),
         ).fetchall()
         return [_audio_row(r) for r in rows]
@@ -246,11 +277,89 @@ class Reader:
         if not self._has_audio:
             return []
         rows = self._conn.execute(
-            f"SELECT {_AUDIO_COLS} FROM audio_segments"
-            " WHERE id > ? AND end_ts > ? ORDER BY end_ts, id LIMIT ?",
+            f"SELECT {self._audio_cols} FROM {self._audio_from}"
+            " WHERE a.id > ? AND a.end_ts > ? ORDER BY a.end_ts, a.id LIMIT ?",
             (after_id, after_ts, limit),
         ).fetchall()
         return [_audio_row(r) for r in rows]
+
+    def audio_embeddings_between(
+        self, start_ts: int, end_ts: int, *, include_assigned: bool = False
+    ) -> dict[int, bytes]:
+        if not self._has_speakers:
+            return {}
+        extra = "" if include_assigned else " AND speaker_id IS NULL"
+        rows = self._conn.execute(
+            "SELECT id, embedding FROM audio_segments"
+            f" WHERE start_ts < ? AND end_ts > ? AND source = 'system'"
+            f" AND embedding IS NOT NULL{extra} ORDER BY start_ts, id",
+            (end_ts, start_ts),
+        ).fetchall()
+        return {int(r["id"]): bytes(r["embedding"]) for r in rows}
+
+    def recent_unidentified_audio(
+        self,
+        limit: int = 50,
+        start_ts: int | None = None,
+        end_ts: int | None = None,
+    ) -> list[AudioSegmentRow]:
+        """Most recent system audio segments with stored embeddings and no assigned speaker."""
+        if not self._has_speakers:
+            return []
+        clauses = ["a.source = 'system'", "a.embedding IS NOT NULL", "a.speaker_id IS NULL"]
+        params: list[object] = []
+        if start_ts is not None:
+            clauses.append("a.end_ts > ?")
+            params.append(start_ts)
+        if end_ts is not None:
+            clauses.append("a.start_ts < ?")
+            params.append(end_ts)
+        params.append(max(1, min(limit, 500)))
+        rows = self._conn.execute(
+            f"SELECT {self._audio_cols} FROM {self._audio_from}"
+            f" WHERE {' AND '.join(clauses)}"
+            " ORDER BY a.start_ts DESC, a.id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [_audio_row(r) for r in rows]
+
+    def speakers_list(self) -> list[SpeakerRow]:
+        if not self._has_speakers:
+            return []
+        rows = self._conn.execute(
+            "SELECT s.id, s.name, s.sample_count, s.model, s.created_ts, s.updated_ts,"
+            " COUNT(a.id) AS segment_count"
+            " FROM speakers s LEFT JOIN audio_segments a ON a.speaker_id = s.id"
+            " GROUP BY s.id ORDER BY LOWER(s.name), s.id"
+        ).fetchall()
+        return [
+            SpeakerRow(
+                id=r["id"],
+                name=r["name"],
+                sample_count=r["sample_count"],
+                segment_count=r["segment_count"],
+                model=r["model"],
+                created_ts=r["created_ts"],
+                updated_ts=r["updated_ts"],
+            )
+            for r in rows
+        ]
+
+    def speaker_stats(self) -> dict[str, int]:
+        if not self._has_speakers:
+            return {"speakers": 0, "with_embedding": 0, "identified": 0}
+        sp_count = self._conn.execute("SELECT count(*) FROM speakers").fetchone()[0]
+        row = self._conn.execute(
+            "SELECT"
+            " SUM(CASE WHEN embedding IS NOT NULL THEN 1 ELSE 0 END),"
+            " SUM(CASE WHEN speaker_id IS NOT NULL THEN 1 ELSE 0 END)"
+            " FROM audio_segments WHERE source = 'system'"
+        ).fetchone()
+        return {
+            "speakers": int(sp_count),
+            "with_embedding": int(row[0] or 0),
+            "identified": int(row[1] or 0),
+        }
 
     def cursor(self, name: str) -> tuple[int, int]:
         row = self._conn.execute(
@@ -376,6 +485,7 @@ class Reader:
         kinds: tuple[str, ...] | None = None,
         *,
         app: str | None = None,
+        speaker: str | None = None,
         sort: str = "recent",
         after: int | None = None,
         offset: int = 0,
@@ -398,6 +508,26 @@ class Reader:
         if after is not None and sort == "recent":
             sql += " AND f.ts < ?"
             params.append(after)
+        if speaker and speaker.strip():
+            spk_low = speaker.strip().lower()
+            if not self._has_audio:
+                return []
+            if spk_low in ("mic", "micrófono", "microfono", "tú", "tu", "yo"):
+                sql += (
+                    " AND f.kind = 'audio' AND EXISTS ("
+                    " SELECT 1 FROM audio_segments a"
+                    " WHERE a.id = f.ref_id AND a.source = 'mic')"
+                )
+            elif self._has_speakers:
+                sql += (
+                    " AND f.kind = 'audio' AND EXISTS ("
+                    " SELECT 1 FROM audio_segments a"
+                    " JOIN speakers sp ON sp.id = a.speaker_id"
+                    " WHERE a.id = f.ref_id AND LOWER(sp.name) = ?)"
+                )
+                params.append(spk_low)
+            else:
+                return []
         if app and app.strip():
             app_low = app.strip().lower()
             app_clauses = [
@@ -450,7 +580,8 @@ class Reader:
         if audio_ids:
             ph = ",".join("?" * len(audio_ids))
             for a in self._conn.execute(
-                f"SELECT {_AUDIO_COLS} FROM audio_segments WHERE id IN ({ph})", audio_ids
+                f"SELECT {self._audio_cols} FROM {self._audio_from} WHERE a.id IN ({ph})",
+                audio_ids,
             ).fetchall():
                 audio_by_id[a["id"]] = _audio_row(a)
 

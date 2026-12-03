@@ -381,3 +381,41 @@ def test_granular_reload_hotswaps_and_restarts_only_changed_subsystems(tmp_path)
     )
     conn.close()
     app.stop()
+
+
+def test_daemon_supervises_always_on_ui(tmp_path):
+    class SpyUi:
+        def __init__(self):
+            self.events = []
+
+        def tick(self, settings, force=False):
+            self.events.append(("tick", force))
+
+        def apply(self, old, new):
+            self.events.append(("apply", old.ui.port, new.ui.port))
+
+        def shutdown(self, settings):
+            self.events.append(("shutdown", settings.ui.always_on))
+
+    config = tmp_path / "config.toml"
+    base = DEFAULT_CONFIG_TOML.replace(
+        '# data_dir = "D:/memorylog"', f"data_dir = '{(tmp_path / 'data').as_posix()}'"
+    ).replace("[audio]\nenabled = true", "[audio]\nenabled = false")
+    config.write_text(base, encoding="utf-8")
+    settings = load_settings(config, create=False)
+    settings.paths.ensure()
+    ui = SpyUi()
+    app = DaemonApp(
+        settings,
+        config,
+        FakeTray(),
+        lambda s, store, paused: FakeCollector(s, paused),
+        ui_supervisor=ui,
+    )
+    app.start(watch_config=False)
+    assert ui.events == [("tick", True)]
+    write(config, base.replace("port = 80 ", "port = 8765 ", 1))
+    assert app.check_config() is True
+    assert ui.events[-1] == ("apply", 80, 8765)
+    app.stop()
+    assert ui.events[-1] == ("shutdown", True)

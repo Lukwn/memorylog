@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf }}">
   <title>memorylog · {% block title %}{% endblock %}</title>
+  <link rel="icon" id="favicon" type="image/png" href="/icon/active.png">
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
@@ -14,6 +15,7 @@
       <a href="/day" class="{{ 'active' if nav == 'day' }}">Día</a>
       <a href="/week" class="{{ 'active' if nav == 'week' }}">Semana</a>
       <a href="/meetings" class="{{ 'active' if nav == 'meetings' }}">Reuniones</a>
+      <a href="/speakers" class="{{ 'active' if nav == 'speakers' }}">Voces</a>
       <a href="/search" class="{{ 'active' if nav == 'search' }}">Buscar</a>
       <a href="/status" class="{{ 'active' if nav == 'status' }}">Estado</a>
       <a href="/settings" class="{{ 'active' if nav == 'settings' }}">Ajustes</a>

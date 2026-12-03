@@ -58,6 +58,7 @@ class DaemonApp:
         hotkey_factory: Callable[[str, Callable[[], None], Callable[[str], None]], object]
         | None = None,
         resource_sampler=None,
+        ui_supervisor=None,
     ) -> None:
         self.settings = settings
         self.config_path = config_path
@@ -66,6 +67,7 @@ class DaemonApp:
         self._collector_factory = collector_factory
         self._hotkey_factory = hotkey_factory
         self._resource_sampler = resource_sampler
+        self._ui = ui_supervisor
         self.collector: Collector | None = None
         self.hotkey = None
         self._lock = threading.RLock()
@@ -153,12 +155,26 @@ class DaemonApp:
             self.collector.start()
             self._start_hotkey()
         self.sample_usage()
+        self._tick_ui(force=True)
         if watch_config:
             self._watcher = threading.Thread(target=self._watch, name="config-watch", daemon=True)
             self._watcher.start()
 
+    def _tick_ui(self, force: bool = False) -> None:
+        if self._ui is None:
+            return
+        try:
+            self._ui.tick(self.settings, force=force)
+        except Exception as exc:
+            log.warning("ui supervisor error: %s", describe_error(exc))
+
     def stop(self) -> None:
         self._stop.set()
+        if self._ui is not None:
+            try:
+                self._ui.shutdown(self.settings)
+            except Exception as exc:
+                log.warning("could not stop the ui: %s", describe_error(exc))
         with self._lock:
             if self.hotkey is not None:
                 self.hotkey.stop()
@@ -175,6 +191,7 @@ class DaemonApp:
                     self.sample_usage()
                 except Exception as exc:
                     log.debug("resource watcher error: %s", describe_error(exc))
+            self._tick_ui()
             now = time.monotonic()
             if self._resource_sampler is None or now - last_config >= CONFIG_CHECK_S - 0.05:
                 last_config = now
@@ -211,7 +228,9 @@ class DaemonApp:
             restart_hotkey = new.hotkey.pause != old_hotkey
             if self.collector is not None and hasattr(self.collector, "apply_settings"):
                 restart_audio = (
-                    new.audio != old.audio or new.exclusions.processes != old.exclusions.processes
+                    new.audio != old.audio
+                    or new.speakers != old.speakers
+                    or new.exclusions.processes != old.exclusions.processes
                 )
                 restart_ocr = new.ocr != old.ocr
                 self.settings = new
@@ -256,6 +275,11 @@ class DaemonApp:
                         self.hotkey.stop()
                     self._start_hotkey()
                 log.info("configuration reloaded")
+        if self._ui is not None:
+            try:
+                self._ui.apply(old, new)
+            except Exception as exc:
+                log.warning("ui supervisor error: %s", describe_error(exc))
         self.tray.refresh()
         self.tray.notify("Configuración aplicada.")
         return True

@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}Voces{% endblock %}
+{% block content %}
+<section id="spk-banner" class="card speakers-banner"></section>
+
+<div class="speakers-grid">
+  <section class="card">
+    <div class="section-head">
+      <h2>Perfiles registrados</h2>
+      <span id="spk-stats" class="muted"></span>
+    </div>
+    <div id="spk-list" class="speakers-list"></div>
+  </section>
+
+  <div class="speakers-side">
+    <section class="card">
+      <h2>Registrar desde archivo WAV</h2>
+      <p class="muted hint">Sube un clip de voz limpia (WAV PCM de 16 bits) para crear o reforzar un perfil.</p>
+      <form id="spk-enroll-form" class="speaker-enroll-form">
+        <label class="field-stack">
+          <span>Nombre de la persona</span>
+          <input id="spk-enroll-name" type="text" maxlength="60" placeholder="Carlos, Ibai, Ana…" required>
+        </label>
+        <label class="field-stack">
+          <span>Audio WAV (16-bit PCM)</span>
+          <input id="spk-enroll-file" type="file" accept=".wav,audio/wav" required>
+        </label>
+        <div class="meeting-meta-bar">
+          <button id="spk-enroll-btn" type="submit" class="primary">Registrar voz</button>
+          <span id="spk-enroll-status" role="status"></span>
+        </div>
+      </form>
+    </section>
+
+    <section class="card">
+      <h2>Re-identificar historial</h2>
+      <p class="muted hint">Aplica los perfiles actuales a segmentos pasados con vector de voz guardado (cualquier app).</p>
+      <label class="check-row">
+        <input id="spk-reid-all" type="checkbox">
+        <span>Reevaluar también segmentos asignados automáticamente</span>
+      </label>
+      <div class="meeting-meta-bar">
+        <button id="spk-reid-btn" type="button">Re-identificar ahora</button>
+        <span id="spk-reid-status" role="status"></span>
+      </div>
+    </section>
+  </div>
+</div>
+
+<section class="card speakers-recent">
+  <div class="section-head">
+    <h2>Voces recientes sin identificar</h2>
+    <span class="muted">Segmentos de cualquier aplicación con vector guardado</span>
+  </div>
+  <div id="spk-recent" class="recent-clips"></div>
+</section>
+{% endblock %}
+{% block scripts %}<script src="/static/speakers.js"></script>{% endblock %}

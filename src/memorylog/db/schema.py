@@ -102,6 +102,34 @@ MIGRATIONS: dict[int, str] = {
     ALTER TABLE meetings ADD COLUMN title TEXT;
     ALTER TABLE meetings ADD COLUMN notes TEXT;
     """,
+    7: """
+    -- Voice identification: speaker profiles, enrollment samples, per-segment embeddings.
+    CREATE TABLE IF NOT EXISTS speakers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        centroid BLOB,
+        sample_count INTEGER NOT NULL DEFAULT 0,
+        model TEXT,
+        created_ts INTEGER NOT NULL,
+        updated_ts INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS speaker_samples (
+        id INTEGER PRIMARY KEY,
+        speaker_id INTEGER NOT NULL REFERENCES speakers (id) ON DELETE CASCADE,
+        embedding BLOB NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        source_segment_id INTEGER REFERENCES audio_segments (id) ON DELETE SET NULL,
+        created_ts INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS ix_spksamp_speaker ON speaker_samples (speaker_id);
+    ALTER TABLE audio_segments
+        ADD COLUMN speaker_id INTEGER REFERENCES speakers (id) ON DELETE SET NULL;
+    ALTER TABLE audio_segments ADD COLUMN speaker_confidence REAL;
+    ALTER TABLE audio_segments ADD COLUMN speaker_manual INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE audio_segments ADD COLUMN embedding BLOB;
+    CREATE INDEX IF NOT EXISTS ix_as_speaker
+        ON audio_segments (speaker_id) WHERE speaker_id IS NOT NULL;
+    """,
 }
 
 OCR_STATES = ("none", "pending", "done", "same", "missing", "error")
@@ -136,11 +164,60 @@ def _migrate_v6(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version=6")
 
 
+def _migrate_v7(conn: sqlite3.Connection) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(audio_segments)").fetchall()}
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS speakers (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                centroid BLOB,
+                sample_count INTEGER NOT NULL DEFAULT 0,
+                model TEXT,
+                created_ts INTEGER NOT NULL,
+                updated_ts INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS speaker_samples (
+                id INTEGER PRIMARY KEY,
+                speaker_id INTEGER NOT NULL REFERENCES speakers (id) ON DELETE CASCADE,
+                embedding BLOB NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                source_segment_id INTEGER REFERENCES audio_segments (id) ON DELETE SET NULL,
+                created_ts INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_spksamp_speaker ON speaker_samples (speaker_id)"
+        )
+        alter_cols = (
+            ("speaker_id", "INTEGER REFERENCES speakers (id) ON DELETE SET NULL"),
+            ("speaker_confidence", "REAL"),
+            ("speaker_manual", "INTEGER NOT NULL DEFAULT 0"),
+            ("embedding", "BLOB"),
+        )
+        for col, spec in alter_cols:
+            if col not in cols:
+                conn.execute(f"ALTER TABLE audio_segments ADD COLUMN {col} {spec}")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_as_speaker ON audio_segments (speaker_id)"
+            " WHERE speaker_id IS NOT NULL"
+        )
+        conn.execute("PRAGMA user_version=7")
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     current = conn.execute("PRAGMA user_version").fetchone()[0]
     for version in sorted(v for v in MIGRATIONS if v > current):
         if version == 6:
             _migrate_v6(conn)
+        elif version == 7:
+            _migrate_v7(conn)
         else:
             conn.executescript(
                 "BEGIN;\n" + MIGRATIONS[version] + f"\nPRAGMA user_version={version};\nCOMMIT;"

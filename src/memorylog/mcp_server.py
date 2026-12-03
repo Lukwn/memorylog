@@ -1,4 +1,4 @@
-"""MCP server (stdio). Read-only except for advancing named cursors."""
+"""MCP server (stdio). Read-only except for cursors, meeting metadata, and speaker labels."""
 
 from __future__ import annotations
 
@@ -6,20 +6,22 @@ import logging
 import re
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 
 from memorylog import __version__
 from memorylog.audio.hallucinations import normalise
 from memorylog.audio.spool import Spool
-from memorylog.config import Settings, TimelineConfig
-from memorylog.db.queries import Reader, advance_cursor
+from memorylog.config import Settings, SpeakersConfig, TimelineConfig
+from memorylog.db import speakers as spk_db
+from memorylog.db.queries import Reader, advance_cursor, update_meeting_meta
 from memorylog.logging_setup import describe_error
 from memorylog.timeline import (
     AUDIO_MERGE_GAP_MS,
     TRANSCRIPT_MERGE_GAP_MS,
     MoreHint,
+    annotate_meeting_speakers,
     build_blocks,
     clip,
     fit_output,
@@ -53,11 +55,15 @@ Typical flow to summarise new activity: get_pending -> summarise -> mark_process
 with the `up_to` value printed at the end of get_pending. Multiple clients can use distinct
 named cursors (configured via `--cursor` / `MEMORYLOG_CURSOR` or the `cursor` argument).
 Use get_timeline for a specific range, get_meetings + get_meeting_transcript for calls,
-get_audio_transcript for full audio, get_screen_text + get_screenshot_ocr(shot_id) for OCR,
+update_meeting(meeting_id, title?, notes?) to set a meeting's title and summary/notes,
+get_audio_transcript(start, end, speaker?, include_ids?) for full audio, get_speakers for
+enrolled voice profiles, get_unidentified_voices to inspect unlabelled audio #id across any
+app, label_speaker to assign a name to Voz N or segment_ids, rename_speaker to rename a
+profile, get_screen_text + get_screenshot_ocr(shot_id) for OCR,
 get_stats(start, end, group_by=app|day|hour) for time breakdowns, get_context(ts, minutes)
 for surrounding activity around a search hit or timestamp, get_status for collector/queue
-health, and search(query, kind=all|title|audio|screen, app?, sort=recent|relevance, after?)
-for full-text lookup (supports "quoted phrases" and prefix*).
+health, and search(query, kind=all|title|audio|screen, app?, speaker?, sort=recent|relevance,
+after?) for full-text lookup (supports "quoted phrases" and prefix*).
 Long outputs are paginated: when a result ends with "Hay más", call the tool again as
 indicated (with `after`). Outputs are compact Spanish text: '[actividad excluida]' marks
 private windows, '🪟' window titles, '♪' audio transcripts, '🖼' screen OCR, '📞' meetings.
@@ -82,6 +88,7 @@ class Tools:
     excerpt_chars: int = 300
     cursor: str = CURSOR
     spool_dir: Path | None = None
+    speakers_cfg: SpeakersConfig = field(default_factory=SpeakersConfig)
 
     def _reader(self) -> Reader | None:
         if not self.db_path.exists():
@@ -129,13 +136,18 @@ class Tools:
         return start_ts, end_ts
 
     @staticmethod
-    def _hint(tool: str, start: str, end: str | None) -> MoreHint:
+    def _hint(tool: str, start: str, end: str | None, *, extra: str | None = None) -> MoreHint:
         """'Hay más' line telling Claude the exact call for the next page."""
 
         def hint(next_ts: int) -> str:
-            args = f"start='{start}'" + (f", end='{end}'" if end else "")
+            parts = [f"start='{start}'"]
+            if end:
+                parts.append(f"end='{end}'")
+            if extra:
+                parts.append(extra)
+            parts.append(f"after='{iso(next_ts)}'")
             return (
-                f"Hay más (desde {hm(next_ts)}): {tool}({args}, after='{iso(next_ts)}')"
+                f"Hay más (desde {hm(next_ts)}): {tool}({', '.join(parts)})"
                 " para la página siguiente."
             )
 
@@ -168,7 +180,12 @@ class Tools:
         )
 
     def get_audio_transcript(
-        self, start: str, end: str | None = None, after: str | None = None
+        self,
+        start: str,
+        end: str | None = None,
+        after: str | None = None,
+        speaker: str | None = None,
+        include_ids: bool = False,
     ) -> str:
         start_ts, end_ts = self._range(start, end)
         if end_ts <= start_ts:
@@ -180,6 +197,16 @@ class Tools:
             segments = reader.audio_between(start_ts, end_ts)
         finally:
             reader.close()
+        if speaker and speaker.strip():
+            spk_low = speaker.strip().lower()
+            self_low = (self.speakers_cfg.self_name or "tú").strip().lower()
+            is_self = spk_low in ("mic", "micrófono", "microfono", "tú", "tu", "yo", self_low)
+            segments = [
+                s
+                for s in segments
+                if (is_self and s.source == "mic")
+                or (s.speaker_name is not None and s.speaker_name.lower() == spk_low)
+            ]
         notice = self._spool_notice()
         if not segments:
             base = "Sin audio transcrito en este rango."
@@ -188,17 +215,230 @@ class Tools:
         for span in merge_audio(segments, TRANSCRIPT_MERGE_GAP_MS):
             lang = f" ({span.language})" if span.language else ""
             s, e = to_local(span.start), to_local(span.end)
-            items.append((span.start, f"{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}"))
+            id_pfx = (
+                f"[#{','.join(str(i) for i in span.segment_ids)}] "
+                if include_ids and span.segment_ids
+                else ""
+            )
+            items.append(
+                (span.start, f"{id_pfx}{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}")
+            )
         head = [f"{_plural(len(segments), 'segmento')} de audio"]
         tail = [notice] if notice else []
+        extra_parts: list[str] = []
+        if speaker and speaker.strip():
+            extra_parts.append(f"speaker={speaker!r}")
+        if include_ids:
+            extra_parts.append("include_ids=True")
+        extra = ", ".join(extra_parts) if extra_parts else None
         return paged_output(
             head,
             items,
             tail,
             self.cfg.max_output_chars,
             parse_time(after) if after else None,
-            self._hint("get_audio_transcript", start, end),
+            self._hint("get_audio_transcript", start, end, extra=extra),
         )
+
+    def get_speakers(self) -> str:
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            speakers = reader.speakers_list()
+            stats = reader.speaker_stats()
+        finally:
+            reader.close()
+        if not speakers:
+            return "No hay perfiles de voz registrados todavía."
+        lines = [
+            f"{_plural(len(speakers), 'perfil')} de voz"
+            f" · {stats['identified']}/{stats['with_embedding']} segmentos con vector identificados"
+        ]
+        for sp in speakers:
+            lines.append(
+                f"  #{sp.id} {sp.name} · {_plural(sp.sample_count, 'muestra')}"
+                f" · {_plural(sp.segment_count, 'segmento')}"
+            )
+        return "\n".join(lines)
+
+    def get_unidentified_voices(
+        self,
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 30,
+    ) -> str:
+        limit = max(1, min(limit, 100))
+        start_ts: int | None = None
+        end_ts: int | None = None
+        if start:
+            start_ts, end_ts = self._range(start, end)
+            if end_ts <= start_ts:
+                return "Rango vacío: 'end' debe ser posterior a 'start'."
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            segs = reader.recent_unidentified_audio(limit=limit, start_ts=start_ts, end_ts=end_ts)
+        finally:
+            reader.close()
+        if not segs:
+            return "No hay segmentos con vector de voz sin identificar en este rango."
+        head = [f"{_plural(len(segs), 'segmento')} con vector de voz sin identificar"]
+        body: list[str] = []
+        for seg in segs:
+            proc = seg.source_process or "audio del sistema"
+            lang = f" ({seg.language})" if seg.language else ""
+            when = f"{to_local(seg.start_ts):%Y-%m-%d %H:%M:%S}"
+            excerpt = _compact_excerpt(seg.transcript, 160)
+            body.append(f"#{seg.id} {when} · {proc}{lang}: {excerpt}")
+        tail = ["Asigna una voz con label_speaker(name='...', segment_ids=[...])."]
+        return fit_output(head, body, tail, self.cfg.max_output_chars)
+
+    def label_speaker(
+        self,
+        name: str,
+        segment_ids: list[int] | None = None,
+        meeting_id: int | None = None,
+        voice_label: str | None = None,
+        enroll: bool = True,
+        reidentify: bool = True,
+        reidentify_all: bool = False,
+    ) -> str:
+        if not self.db_path.exists():
+            return NO_DATA
+        target_ids: list[int] = []
+        re_start: int | None = None
+        re_end: int | None = None
+        do_reid_all = bool(reidentify and reidentify_all)
+
+        if meeting_id is not None and voice_label and voice_label.strip():
+            reader = Reader(self.db_path)
+            try:
+                m = reader.meeting(meeting_id)
+                if m is None:
+                    return f"No existe la reunión #{meeting_id}."
+                segments = reader.audio_between(m.start_ts, m.end_ts)
+                embeddings = reader.audio_embeddings_between(m.start_ts, m.end_ts)
+            finally:
+                reader.close()
+            _, clusters = annotate_meeting_speakers(
+                segments,
+                embeddings,
+                self_name=self.speakers_cfg.self_name,
+                cluster_unknown=True,
+                cluster_threshold=self.speakers_cfg.cluster_threshold,
+            )
+            wanted = voice_label.strip().lower()
+            target_ids = [sid for sid, lbl in clusters.items() if lbl.lower() == wanted]
+            if not target_ids:
+                avail = sorted(set(clusters.values()))
+                if avail:
+                    return (
+                        f"No existe '{voice_label}' en la reunión #{meeting_id}."
+                        f" Voces disponibles: {', '.join(avail)}."
+                    )
+                return f"No hay voces sin identificar en la reunión #{meeting_id}."
+            if reidentify and not reidentify_all:
+                re_start, re_end = m.start_ts, m.end_ts
+        elif segment_ids:
+            target_ids = [int(x) for x in segment_ids]
+            if reidentify:
+                if meeting_id is not None and not reidentify_all:
+                    reader = Reader(self.db_path)
+                    try:
+                        m = reader.meeting(meeting_id)
+                    finally:
+                        reader.close()
+                    if m is not None:
+                        re_start, re_end = m.start_ts, m.end_ts
+                    else:
+                        do_reid_all = True
+                else:
+                    do_reid_all = True
+        else:
+            return "Indica 'segment_ids' o bien 'meeting_id' junto con 'voice_label' (ej. 'Voz 1')."
+
+        try:
+            res = spk_db.assign_segments(
+                self.db_path,
+                target_ids,
+                speaker_name=name,
+                enroll=enroll,
+                reidentify_start=re_start,
+                reidentify_end=re_end,
+                reidentify_all=do_reid_all,
+                threshold=self.speakers_cfg.threshold,
+                model=self.speakers_cfg.model,
+            )
+        except (ValueError, LookupError, RuntimeError) as exc:
+            return str(exc)
+
+        parts = [f"Voz '{res['speaker_name']}' asignada a {_plural(res['assigned'], 'segmento')}"]
+        if res["enrolled"]:
+            parts.append(f"{_plural(res['enrolled'], 'muestra')} guardada(s)")
+        if res["reidentified"]:
+            parts.append(f"{res['reidentified']} re-identificado(s)")
+        return " · ".join(parts) + "."
+
+    def rename_speaker(self, old_name: str, new_name: str) -> str:
+        if not self.db_path.exists():
+            return NO_DATA
+        sp = spk_db.get_speaker_by_name(self.db_path, old_name)
+        if sp is None:
+            return f"No existe el perfil de voz '{old_name}'."
+        try:
+            ok = spk_db.rename_speaker(self.db_path, sp.id, new_name)
+        except ValueError as exc:
+            return str(exc)
+        if not ok:
+            return f"No se pudo renombrar el perfil '{sp.name}'."
+        return f"Perfil de voz '{sp.name}' renombrado a '{new_name.strip()}'."
+
+    def update_meeting(
+        self,
+        meeting_id: int,
+        title: str | None = None,
+        notes: str | None = None,
+    ) -> str:
+        if title is None and notes is None:
+            return "Indica al menos 'title' o 'notes' para actualizar la reunión."
+        reader = self._reader()
+        if reader is None:
+            return NO_DATA
+        try:
+            existing = reader.meeting(meeting_id)
+        finally:
+            reader.close()
+        if existing is None:
+            return f"No existe la reunión #{meeting_id}."
+        final_title = existing.title if title is None else title
+        final_notes = existing.notes if notes is None else notes
+        try:
+            updated = update_meeting_meta(self.db_path, meeting_id, final_title, final_notes)
+        except ValueError as exc:
+            return str(exc)
+        if not updated:
+            return (
+                "La base de datos aún no tiene soporte para metadatos de reuniones (v6+); "
+                "reinicia el colector."
+            )
+        reader2 = Reader(self.db_path)
+        try:
+            saved = reader2.meeting(meeting_id)
+        finally:
+            reader2.close()
+        parts: list[str] = [f"Reunión #{meeting_id} actualizada"]
+        if saved is not None:
+            if saved.title:
+                parts.append(f"título: «{saved.title}»")
+            elif title is not None:
+                parts.append("título borrado")
+            if saved.notes:
+                parts.append(f"notas: {len(saved.notes)} caracteres")
+            elif notes is not None:
+                parts.append("notas borradas")
+        return " · ".join(parts) + "."
 
     def get_screen_text(self, start: str, end: str | None = None, after: str | None = None) -> str:
         start_ts, end_ts = self._range(start, end)
@@ -323,7 +563,9 @@ class Tools:
             self._hint("get_meetings", start, end),
         )
 
-    def get_meeting_transcript(self, meeting_id: int, after: str | None = None) -> str:
+    def get_meeting_transcript(
+        self, meeting_id: int, after: str | None = None, include_ids: bool = False
+    ) -> str:
         reader = self._reader()
         if reader is None:
             return NO_DATA
@@ -332,8 +574,22 @@ class Tools:
             if m is None:
                 return f"No existe la reunión #{meeting_id}."
             segments = reader.audio_between(m.start_ts, m.end_ts)
+            embeddings = (
+                reader.audio_embeddings_between(m.start_ts, m.end_ts)
+                if segments and self.speakers_cfg.cluster_unknown
+                else {}
+            )
         finally:
             reader.close()
+        clusters: dict[int, str] = {}
+        if segments:
+            segments, clusters = annotate_meeting_speakers(
+                segments,
+                embeddings,
+                self_name=self.speakers_cfg.self_name,
+                cluster_unknown=self.speakers_cfg.cluster_unknown,
+                cluster_threshold=self.speakers_cfg.cluster_threshold,
+            )
         open_suffix = " (en curso)" if not m.closed else ""
         who = meeting_app_label(m)
         title_part = f" — {m.title}" if getattr(m, "title", None) else ""
@@ -355,7 +611,14 @@ class Tools:
         for span in merge_audio(segments, TRANSCRIPT_MERGE_GAP_MS):
             lang = f" ({span.language})" if span.language else ""
             s, e = to_local(span.start), to_local(span.end)
-            items.append((span.start, f"{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}"))
+            id_pfx = (
+                f"[#{','.join(str(i) for i in span.segment_ids)}] "
+                if include_ids and span.segment_ids
+                else ""
+            )
+            items.append(
+                (span.start, f"{id_pfx}{s:%H:%M:%S}–{e:%H:%M:%S} {span.who}{lang}: {span.text}")
+            )
         speech = sum(seg.duration_ms for seg in segments)
         head = [title_line]
         if notes_line:
@@ -363,12 +626,26 @@ class Tools:
         head.append(
             f"{_plural(len(segments), 'segmento')} de audio · {fmt_duration(speech)} de voz"
         )
-        tail = [notice] if notice else []
+        tail: list[str] = []
+        if clusters:
+            counts: dict[str, int] = {}
+            for lbl in clusters.values():
+                counts[lbl] = counts.get(lbl, 0) + 1
+            summary = ", ".join(f"{lbl} ({cnt} seg.)" for lbl, cnt in counts.items())
+            first_lbl = next(iter(counts))
+            tail.append(
+                f"Voces sin identificar: {summary}"
+                f" · label_speaker(name='...', meeting_id={meeting_id},"
+                f" voice_label='{first_lbl}')"
+            )
+        if notice:
+            tail.append(notice)
 
         def hint(next_ts: int) -> str:
+            inc = ", include_ids=True" if include_ids else ""
             return (
                 f"Hay más (desde {hm(next_ts)}):"
-                f" get_meeting_transcript(meeting_id={meeting_id}, after='{iso(next_ts)}')"
+                f" get_meeting_transcript(meeting_id={meeting_id}{inc}, after='{iso(next_ts)}')"
                 " para la página siguiente."
             )
 
@@ -842,6 +1119,7 @@ class Tools:
         end: str | None = None,
         kind: str = "all",
         app: str | None = None,
+        speaker: str | None = None,
         sort: str = "recent",
         after: str | None = None,
     ) -> str:
@@ -880,6 +1158,7 @@ class Tools:
                 limit=page_limit + 1,
                 kinds=SEARCH_KINDS[kind],
                 app=app,
+                speaker=speaker,
                 sort=sort,
                 after=after_ts,
                 offset=offset,
@@ -930,6 +1209,8 @@ class Tools:
                 extra_args.append(f"kind={kind!r}")
             if app:
                 extra_args.append(f"app={app!r}")
+            if speaker:
+                extra_args.append(f"speaker={speaker!r}")
             if sort != "recent":
                 extra_args.append(f"sort={sort!r}")
             extra_args.append(f"after={next_after!r}")
@@ -1007,6 +1288,8 @@ def _who(hit) -> tuple[str, int]:
     if hit.session is not None:
         return hit.session.process_name or "?", hit.session.duration_ms
     if hit.audio is not None:
+        if hit.audio.speaker_name:
+            return hit.audio.speaker_name, 0
         who = "micrófono" if hit.audio.source == "mic" else hit.audio.source_process or "audio"
         return who, 0
     if hit.shot is not None:
@@ -1071,6 +1354,7 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         excerpt_chars=settings.audio.excerpt_chars,
         cursor=resolved_cursor,
         spool_dir=settings.paths.audio_spool,
+        speakers_cfg=settings.speakers,
     )
     server = MCPServer("memorylog", version=__version__, instructions=INSTRUCTIONS)
 
@@ -1086,13 +1370,72 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         return tools.get_timeline(start, end, after)
 
     @server.tool()
-    def get_audio_transcript(start: str, end: str | None = None, after: str | None = None) -> str:
+    def get_audio_transcript(
+        start: str,
+        end: str | None = None,
+        after: str | None = None,
+        speaker: str | None = None,
+        include_ids: bool = False,
+    ) -> str:
         """Full audio transcripts between start and end (same time formats as get_timeline).
 
+        speaker: optional voice/speaker name filter (case-insensitive, or 'mic'/'Tú').
+        include_ids: if True, prefix each span with its segment IDs ([#12,#13]) for label_speaker.
         Paginated like get_timeline (follow the `after` call printed at the end).
         Includes a notice if audio chunks are still queued for transcription.
         """
-        return tools.get_audio_transcript(start, end, after)
+        return tools.get_audio_transcript(
+            start, end, after, speaker=speaker, include_ids=include_ids
+        )
+
+    @server.tool()
+    def get_speakers() -> str:
+        """List enrolled voice profiles with sample counts and attributed audio segment counts."""
+        return tools.get_speakers()
+
+    @server.tool()
+    def get_unidentified_voices(
+        start: str | None = None,
+        end: str | None = None,
+        limit: int = 30,
+    ) -> str:
+        """List recent unidentified audio segments that have voice vectors, across any app.
+
+        Returns segment #id, timestamp, app and transcript excerpt so you can assign names
+        using label_speaker(name=..., segment_ids=[...]).
+        """
+        return tools.get_unidentified_voices(start, end, limit)
+
+    @server.tool()
+    def label_speaker(
+        name: str,
+        segment_ids: list[int] | None = None,
+        meeting_id: int | None = None,
+        voice_label: str | None = None,
+        enroll: bool = True,
+        reidentify: bool = True,
+        reidentify_all: bool = False,
+    ) -> str:
+        """Assign a person's name to voice segments or a clustered 'Voz N' inside a meeting.
+
+        Provide either (meeting_id + voice_label like 'Voz 1') OR segment_ids (from
+        get_unidentified_voices or include_ids=True). Creates the voice profile if new,
+        enrolls the voice embeddings when enroll=True, and re-identifies matching segments.
+        """
+        return tools.label_speaker(
+            name=name,
+            segment_ids=segment_ids,
+            meeting_id=meeting_id,
+            voice_label=voice_label,
+            enroll=enroll,
+            reidentify=reidentify,
+            reidentify_all=reidentify_all,
+        )
+
+    @server.tool()
+    def rename_speaker(old_name: str, new_name: str) -> str:
+        """Rename an existing voice profile (preserving all samples and attributed segments)."""
+        return tools.rename_speaker(old_name, new_name)
 
     @server.tool()
     def get_screen_text(start: str, end: str | None = None, after: str | None = None) -> str:
@@ -1118,12 +1461,23 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         return tools.get_meetings(start, end, after)
 
     @server.tool()
-    def get_meeting_transcript(meeting_id: int, after: str | None = None) -> str:
+    def get_meeting_transcript(
+        meeting_id: int, after: str | None = None, include_ids: bool = False
+    ) -> str:
         """Full audio transcript for a specific meeting ID returned by get_meetings.
 
+        include_ids: if True, prefix each span with its segment IDs ([#12]) for label_speaker.
         Paginated via `after` for long calls.
         """
-        return tools.get_meeting_transcript(meeting_id, after)
+        return tools.get_meeting_transcript(meeting_id, after, include_ids=include_ids)
+
+    @server.tool()
+    def update_meeting(meeting_id: int, title: str | None = None, notes: str | None = None) -> str:
+        """Update a meeting's title and/or summary notes (shown in the Web UI and Markdown).
+
+        Only fields provided (not None) are updated; pass '' to clear a field.
+        """
+        return tools.update_meeting(meeting_id, title=title, notes=notes)
 
     @server.tool()
     def get_context(ts: str, minutes: int = 5) -> str:
@@ -1166,6 +1520,7 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         end: str | None = None,
         kind: str = "all",
         app: str | None = None,
+        speaker: str | None = None,
         sort: str = "recent",
         after: str | None = None,
     ) -> str:
@@ -1174,10 +1529,13 @@ def build_server(settings: Settings, cursor: str = CURSOR):
         All terms must match; '"exact phrase"' matches a phrase; 'term*' = prefix search.
         Accents are ignored. kind: 'all' (default), 'title' (🪟), 'audio' (♪) or 'screen' (🖼).
         app: optional process name filter (case-insensitive, e.g. 'code.exe').
+        speaker: optional speaker name filter for audio transcripts (e.g. 'Carlos' or 'Tú').
         sort: 'recent' (default, newest first) or 'relevance' (FTS5 BM25 ranking).
         after: pagination cursor printed at the end when there are more results.
         """
-        return tools.search(query, start, end, kind, app=app, sort=sort, after=after)
+        return tools.search(
+            query, start, end, kind, app=app, speaker=speaker, sort=sort, after=after
+        )
 
     @server.tool()
     def mark_processed(up_to: str, cursor: str | None = None) -> str:

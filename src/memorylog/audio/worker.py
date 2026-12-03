@@ -91,11 +91,39 @@ def pick_language(
     return chosen
 
 
+def _slice_segment_speech(
+    samples: np.ndarray,
+    start_s: float,
+    end_s: float,
+    speech_chunks: list[dict] | None,
+    min_samples: int,
+) -> np.ndarray | None:
+    """Extract speech-only samples overlapping [start_s, end_s], or None if too short."""
+    lo = max(0, int(round(start_s * TARGET_RATE)))
+    hi = min(samples.size, int(round(end_s * TARGET_RATE)))
+    if hi <= lo:
+        return None
+    if speech_chunks is not None:
+        parts = []
+        for chunk in speech_chunks:
+            a = max(lo, int(chunk["start"]))
+            b = min(hi, int(chunk["end"]))
+            if b > a:
+                parts.append(samples[a:b])
+        if not parts:
+            return None
+        joined = np.concatenate(parts, axis=0)
+        return joined if joined.size >= min_samples else None
+    return samples[lo:hi] if (hi - lo) >= min_samples else None
+
+
 def whisper_transcriber(
     model,
     cfg: AudioConfig,
     *,
     vad: VadCallable | None = _silero_vad,
+    embedder=None,
+    min_speaker_segment_s: float = 0.8,
     clock: Callable[[], float] = time.monotonic,
 ) -> Transcriber:
     fixed_language = None if cfg.language == "auto" else cfg.language
@@ -114,6 +142,7 @@ def whisper_transcriber(
     # on every consecutive chunk in a meeting.
     lang_cache: dict[str, tuple[str, float, float]] = {}
     cache_min_prob = max(0.8, cfg.language_min_prob)
+    min_spk_samples = max(400, int(round(min_speaker_segment_s * TARGET_RATE)))
 
     def transcribe(
         samples: np.ndarray,
@@ -123,6 +152,7 @@ def whisper_transcriber(
     ) -> ChunkResult:
         orig_duration = round(samples.size / TARGET_RATE, 2)
         ts_map = None
+        speech_chunks: list[dict] | None = None
         audio = samples
 
         if vad is not None:
@@ -191,6 +221,19 @@ def whisper_transcriber(
             )
             for s in segments
         ]
+
+        if embedder is not None and source == "system" and out:
+            for seg in out:
+                try:
+                    seg_audio = _slice_segment_speech(
+                        samples, seg.start_s, seg.end_s, speech_chunks, min_spk_samples
+                    )
+                    if seg_audio is not None:
+                        vec = embedder.embed(seg_audio)
+                        if vec is not None:
+                            seg.embedding = [round(float(x), 5) for x in vec]
+                except Exception as exc:
+                    log.warning("speaker embedding failed: %s", describe_error(exc))
 
         if used_cache and (not out or (sum(s.avg_logprob for s in out) / len(out)) < -0.8):
             # Poor confidence under cached language (e.g. speaker switched language):

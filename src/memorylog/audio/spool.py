@@ -40,6 +40,7 @@ class SegmentResult:
     avg_logprob: float
     no_speech_prob: float
     compression_ratio: float
+    embedding: list[float] | None = None
 
 
 @dataclass

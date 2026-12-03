@@ -2,9 +2,11 @@
 
 The server only listens on 127.0.0.1, but any local process or any web page
 open in the browser can still send requests to it. Defences:
-- a random token, given once in the URL opened from the tray, becomes an
-  HttpOnly SameSite=Strict cookie; every request needs it;
-- the Host header must be 127.0.0.1:<port> or localhost:<port> (DNS rebinding);
+- a random token (persisted in <data>/ui_secret), given in the URL opened from
+  the tray, becomes a long-lived HttpOnly SameSite=Strict cookie; every request
+  needs it, so a bookmark works after the first visit;
+- the Host header must be 127.0.0.1, localhost or the configured host name
+  (e.g. memorylog.localhost, loopback by definition) on our port (DNS rebinding);
 - state-changing requests need an X-CSRF-Token header;
 - a strict Content-Security-Policy (no inline scripts, no external resources).
 """
@@ -19,9 +21,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 
 COOKIE = "memorylog_session"
+# The tray-icon favicon carries no data: served without the cookie (Host is still checked)
+# so the browser shows it on the access-denied page and in bookmarks too.
+PUBLIC_PATHS = frozenset(
+    {"/favicon.ico", "/icon/active.png", "/icon/paused.png", "/icon/meeting.png"}
+)
+COOKIE_MAX_AGE_S = 400 * 24 * 3600  # browsers cap persistent cookies at 400 days
 DENIED = (
-    "Acceso no autorizado. Abre la interfaz desde el icono de memorylog en la bandeja "
-    "(menú «Abrir interfaz»)."
+    "Acceso no autorizado. Abre la interfaz una vez desde el icono de memorylog en la "
+    "bandeja (menú «Abrir interfaz»); a partir de ahí este navegador recordará el acceso."
 )
 CSP = (
     "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
@@ -61,6 +69,12 @@ def install(
         if request.headers.get("host", "").lower() not in allowed_hosts:
             return _apply_headers(PlainTextResponse("Host no permitido.", status_code=400))
         given = request.query_params.get("t")
+        if (
+            given is None
+            and request.method in ("GET", "HEAD")
+            and (request.url.path in PUBLIC_PATHS)
+        ):
+            return _apply_headers(await call_next(request))
         if given is not None:
             if not _same(given, token):
                 return _apply_headers(PlainTextResponse(DENIED, status_code=401))
@@ -69,7 +83,14 @@ def install(
             rest = {k: v for k, v in request.query_params.items() if k != "t"}
             target = request.url.path + (f"?{urlencode(rest)}" if rest else "")
             response = RedirectResponse(target, status_code=303)
-            response.set_cookie(COOKIE, token, httponly=True, samesite="strict", path="/")
+            response.set_cookie(
+                COOKIE,
+                token,
+                max_age=COOKIE_MAX_AGE_S,
+                httponly=True,
+                samesite="strict",
+                path="/",
+            )
             return _apply_headers(response)
         if not _same(request.cookies.get(COOKIE), token):
             return _apply_headers(PlainTextResponse(DENIED, status_code=401))

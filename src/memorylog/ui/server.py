@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
+import io
 import logging
 import os
-import secrets
 import socket
 import sqlite3
 import threading
@@ -15,22 +16,25 @@ from datetime import date, timedelta
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from tomlkit.exceptions import TOMLKitError
 
+from memorylog.audio import speakers as spk_audio
 from memorylog.audio.hallucinations import normalise
 from memorylog.audio.spool import Spool
 from memorylog.config import Settings
 from memorylog.db import queries as db_queries
+from memorylog.db import speakers as spk_db
 from memorylog.db.queries import Reader
 from memorylog.db.schema import connect as connect_db
 from memorylog.logging_setup import describe_error
 from memorylog.mcp_server import _fts_query
 from memorylog.timeline import (
     TRANSCRIPT_MERGE_GAP_MS,
+    annotate_meeting_speakers,
     block_titles,
     build_blocks,
     clip,
@@ -288,6 +292,8 @@ def _hit_who(h) -> str | None:
     if h.session is not None:
         return h.session.process_name
     if h.audio is not None:
+        if getattr(h.audio, "speaker_name", None):
+            return h.audio.speaker_name
         return "micrófono" if h.audio.source == "mic" else h.audio.source_process
     if h.shot is not None:
         return h.shot.process_name
@@ -371,6 +377,25 @@ def worker_running() -> bool:
     return False
 
 
+# Same drawing as the tray icon: (paused, meeting) per state.
+ICON_STATES = {"active": (False, False), "paused": (True, False), "meeting": (False, True)}
+_ICON_CACHE = "public, max-age=86400"
+
+
+@functools.cache
+def icon_bytes(state: str, fmt: str) -> bytes:
+    from memorylog.collector.tray import make_icon
+
+    paused, meeting = ICON_STATES[state]
+    buf = io.BytesIO()
+    img = make_icon(paused, meeting=meeting)
+    if fmt == "ico":
+        img.save(buf, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
+    else:
+        img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
 def create_app(
     settings: Settings,
     config_path: Path,
@@ -404,6 +429,22 @@ def create_app(
     def root():
         return RedirectResponse("/day", status_code=303)
 
+    @app.get("/favicon.ico")
+    def favicon():
+        return Response(
+            icon_bytes("active", "ico"),
+            media_type="image/x-icon",
+            headers={"Cache-Control": _ICON_CACHE},
+        )
+
+    @app.get("/icon/{state}.png")
+    def state_icon(state: str):
+        if state not in ICON_STATES:
+            raise HTTPException(404)
+        return Response(
+            icon_bytes(state, "png"), media_type="image/png", headers={"Cache-Control": _ICON_CACHE}
+        )
+
     @app.get("/day")
     def day_page(request: Request):
         return page(request, "day.html")
@@ -424,6 +465,10 @@ def create_app(
     def meetings_page(request: Request):
         return page(request, "meetings.html")
 
+    @app.get("/speakers")
+    def speakers_page(request: Request):
+        return page(request, "speakers.html")
+
     @app.get("/api/processing")
     def api_processing():
         now = now_ms()
@@ -437,6 +482,7 @@ def create_app(
         ocr: dict = {"counts": {}, "last_hour": 0, "last_ts": None, "oldest_pending_ts": None}
         audio_db: dict = {"segments_last_hour": 0, "speech_seconds_last_hour": 0, "last_ts": None}
         active_meetings: list[dict] = []
+        speaker_count = 0
         if paths.db.exists():
             r = Reader(paths.db)
             try:
@@ -447,6 +493,9 @@ def create_app(
                 open_fn = getattr(r, "open_meetings", None)
                 if callable(open_fn):
                     active_meetings = [_meeting_dict(m) for m in open_fn()]
+                spk_fn = getattr(r, "speaker_stats", None)
+                if callable(spk_fn):
+                    speaker_count = spk_fn().get("speakers", 0)
             finally:
                 r.close()
             collector = {
@@ -502,6 +551,14 @@ def create_app(
                 **audio_db,
             },
             "ocr": {"enabled": live.ocr.enabled, **ocr},
+            "speakers": {
+                "enabled": live.speakers.enabled,
+                "model": live.speakers.model,
+                "model_present": spk_audio.is_speaker_model_present(
+                    paths.models, live.speakers.model
+                ),
+                "speaker_count": speaker_count,
+            },
             "disk": disk_usage(paths),
         }
 
@@ -545,7 +602,14 @@ def create_app(
                 {
                     "start": s.start,
                     "end": s.end,
+                    "source": s.source,
+                    "process": s.process,
                     "who": s.who,
+                    "speaker_id": s.speaker_id,
+                    "speaker_name": s.speaker_name,
+                    "segment_ids": s.segment_ids,
+                    "has_embedding": s.has_embedding,
+                    "manual": s.speaker_manual,
                     "language": s.language,
                     "text": s.text,
                 }
@@ -640,32 +704,86 @@ def create_app(
 
     @app.get("/api/meetings/{meeting_id}")
     def api_meeting_detail(meeting_id: int):
+        live = current_settings()
         r = reader()
         try:
             m = _meeting_by_id(r, meeting_id)
             if m is None:
                 raise HTTPException(404, "Reunión no encontrada")
             audio = r.audio_between(m.start_ts, m.end_ts)
+            emb_fn = getattr(r, "audio_embeddings_between", None)
+            embeddings = (
+                emb_fn(m.start_ts, m.end_ts)
+                if callable(emb_fn) and live.speakers.cluster_unknown
+                else {}
+            )
+            spk_fn = getattr(r, "speakers_list", None)
+            enrolled = spk_fn() if callable(spk_fn) else []
         finally:
             r.close()
         shots = _day_shots(paths.db, m.start_ts, m.end_ts + 1)
-        spans = merge_audio(audio, TRANSCRIPT_MERGE_GAP_MS)
-        transcript = [
-            {
-                "start": s.start,
-                "end": s.end,
-                "time": f"{to_local(s.start):%H:%M:%S}",
-                "source": s.source,
-                "speaker": "Tú" if s.source == "mic" else s.who,
-                "language": s.language,
-                "text": s.text,
-            }
-            for s in spans
-        ]
+        annotated, clusters = annotate_meeting_speakers(
+            audio,
+            embeddings,
+            self_name=live.speakers.self_name,
+            cluster_unknown=live.speakers.cluster_unknown,
+            cluster_threshold=live.speakers.cluster_threshold,
+        )
+        cluster_seg_ids: dict[str, list[int]] = {}
+        for seg_id, label in clusters.items():
+            cluster_seg_ids.setdefault(label, []).append(seg_id)
+
+        spans = merge_audio(annotated, TRANSCRIPT_MERGE_GAP_MS)
+        transcript = []
+        part_map: dict[tuple[str, int | None, str], dict] = {}
+        for s in spans:
+            cid = clusters.get(s.segment_ids[0]) if s.speaker_id is None and s.segment_ids else None
+            c_seg_ids = cluster_seg_ids.get(cid, []) if cid else []
+            transcript.append(
+                {
+                    "start": s.start,
+                    "end": s.end,
+                    "time": f"{to_local(s.start):%H:%M:%S}",
+                    "source": s.source,
+                    "process": s.process,
+                    "speaker": s.who,
+                    "speaker_id": s.speaker_id,
+                    "segment_ids": s.segment_ids,
+                    "cluster_id": cid,
+                    "cluster_segment_ids": c_seg_ids,
+                    "has_embedding": s.has_embedding,
+                    "manual": s.speaker_manual,
+                    "language": s.language,
+                    "text": s.text,
+                }
+            )
+            p_key = (s.source, s.speaker_id, s.who)
+            entry = part_map.get(p_key)
+            if entry is None:
+                entry = {
+                    "label": s.who,
+                    "source": s.source,
+                    "speaker_id": s.speaker_id,
+                    "cluster_id": cid,
+                    "segment_ids": list(c_seg_ids if cid else s.segment_ids),
+                    "speech_ms": 0,
+                    "has_embedding": s.has_embedding,
+                }
+                part_map[p_key] = entry
+            elif not cid:
+                entry["segment_ids"].extend(s.segment_ids)
+                entry["has_embedding"] = entry["has_embedding"] or s.has_embedding
+            entry["speech_ms"] += s.speech_ms
+
+        participants = sorted(part_map.values(), key=lambda p: p["speech_ms"], reverse=True)
         speech = sum(a.duration_ms for a in audio)
         return {
             "meeting": _meeting_dict(m, segment_count=len(audio), speech_ms=speech),
             "transcript": transcript,
+            "participants": participants,
+            "speakers": [
+                {"id": sp.id, "name": sp.name, "sample_count": sp.sample_count} for sp in enrolled
+            ],
             "shots": [
                 {
                     **sh,
@@ -789,7 +907,20 @@ def create_app(
                 "monitors": monitor_shots,
             },
             "audio": [
-                {"start": s.start, "end": s.end, "who": s.who, "text": s.text} for s in audio
+                {
+                    "start": s.start,
+                    "end": s.end,
+                    "source": s.source,
+                    "process": s.process,
+                    "who": s.who,
+                    "speaker_id": s.speaker_id,
+                    "speaker_name": s.speaker_name,
+                    "segment_ids": s.segment_ids,
+                    "has_embedding": s.has_embedding,
+                    "manual": s.speaker_manual,
+                    "text": s.text,
+                }
+                for s in audio
             ],
         }
 
@@ -959,10 +1090,308 @@ def create_app(
         app.state.settings = validated
         return {"ok": True, "added": added, "process": proc.strip().lower(), "mode": mode}
 
+    def _ensure_v7_db() -> JSONResponse | None:
+        if not paths.db.exists():
+            raise HTTPException(503, "Aún no hay datos: arranca el colector.")
+        conn = connect_db(paths.db, readonly=True)
+        try:
+            v = conn.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            conn.close()
+        if v < 7:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": (
+                        "La base de datos aún no tiene soporte para perfiles de voz (v7); "
+                        "reinicia el colector para migrarla."
+                    ),
+                },
+                status_code=409,
+            )
+        return None
+
+    @app.get("/api/speakers")
+    def api_speakers():
+        live = current_settings()
+        spk_cfg = live.speakers
+        model_present = spk_audio.is_speaker_model_present(paths.models, spk_cfg.model)
+        speakers_out: list[dict] = []
+        stats = {"speakers": 0, "with_embedding": 0, "identified": 0}
+        recent_out: list[dict] = []
+        if paths.db.exists():
+            r = Reader(paths.db)
+            try:
+                if hasattr(r, "speakers_list"):
+                    speakers_out = [
+                        {
+                            "id": sp.id,
+                            "name": sp.name,
+                            "sample_count": sp.sample_count,
+                            "segment_count": sp.segment_count,
+                            "model": sp.model,
+                            "created_ts": sp.created_ts,
+                            "updated_ts": sp.updated_ts,
+                        }
+                        for sp in r.speakers_list()
+                    ]
+                if hasattr(r, "speaker_stats"):
+                    stats = r.speaker_stats()
+                if hasattr(r, "recent_unidentified_audio"):
+                    for seg in r.recent_unidentified_audio(50):
+                        dt = to_local(seg.start_ts)
+                        recent_out.append(
+                            {
+                                "id": seg.id,
+                                "start": seg.start_ts,
+                                "end": seg.end_ts,
+                                "date": f"{dt:%Y-%m-%d}",
+                                "time": f"{dt:%H:%M:%S}",
+                                "process": seg.source_process or "audio del sistema",
+                                "language": seg.language,
+                                "text": seg.transcript,
+                            }
+                        )
+            finally:
+                r.close()
+        return {
+            "enabled": spk_cfg.enabled,
+            "model": spk_cfg.model,
+            "model_present": model_present,
+            "threshold": spk_cfg.threshold,
+            "speakers": speakers_out,
+            "stats": stats,
+            "recent_unidentified": recent_out,
+        }
+
+    @app.post("/api/speakers")
+    async def api_speakers_create(request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+            raise HTTPException(400, "Falta el nombre de la persona")
+        live = current_settings()
+        try:
+            sp = spk_db.create_speaker(paths.db, body["name"], model=live.speakers.model)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {
+            "ok": True,
+            "speaker": {
+                "id": sp.id,
+                "name": sp.name,
+                "sample_count": sp.sample_count,
+                "segment_count": sp.segment_count,
+            },
+        }
+
+    @app.post("/api/speakers/assign")
+    async def api_speakers_assign(request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON no válido")
+        raw_ids = body.get("segment_ids")
+        if not isinstance(raw_ids, list) or not raw_ids:
+            raise HTTPException(400, "Faltan segment_ids")
+        try:
+            seg_ids = [int(x) for x in raw_ids]
+        except (TypeError, ValueError):
+            raise HTTPException(400, "segment_ids no válidos") from None
+
+        if body.get("unassign"):
+            cleared = spk_db.unassign_segments(paths.db, seg_ids)
+            return {"ok": True, "unassigned": cleared}
+
+        speaker_id = body.get("speaker_id")
+        if speaker_id is not None:
+            try:
+                speaker_id = int(speaker_id)
+            except (TypeError, ValueError):
+                raise HTTPException(400, "speaker_id no válido") from None
+        speaker_name = body.get("speaker_name")
+        if speaker_name is not None and not isinstance(speaker_name, str):
+            raise HTTPException(400, "speaker_name no válido")
+        enroll = bool(body.get("enroll", True))
+        reidentify_all = bool(body.get("reidentify_all", False))
+        re_start = body.get("reidentify_start")
+        re_end = body.get("reidentify_end")
+        try:
+            re_start_i = int(re_start) if re_start is not None else None
+            re_end_i = int(re_end) if re_end is not None else None
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Rango de re-identificación no válido") from None
+
+        live = current_settings()
+        try:
+            res = spk_db.assign_segments(
+                paths.db,
+                seg_ids,
+                speaker_id=speaker_id,
+                speaker_name=speaker_name,
+                enroll=enroll,
+                reidentify_start=re_start_i,
+                reidentify_end=re_end_i,
+                reidentify_all=reidentify_all,
+                threshold=live.speakers.threshold,
+                model=live.speakers.model,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return {"ok": True, **res}
+
+    @app.post("/api/speakers/reidentify")
+    async def api_speakers_reidentify(request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            raise HTTPException(400, "JSON no válido")
+        only_unassigned = bool(body.get("only_unassigned", True))
+        try:
+            start_ms = parse_time(body["start"]) if body.get("start") else None
+            end_ms = parse_time(body["end"], is_end=True) if body.get("end") else None
+        except (ValueError, TypeError, OverflowError):
+            raise HTTPException(400, "Fecha no válida") from None
+        live = current_settings()
+        updated = spk_db.reidentify_segments(
+            paths.db,
+            start_ts=start_ms,
+            end_ts=end_ms,
+            threshold=live.speakers.threshold,
+            only_unassigned=only_unassigned,
+        )
+        return {"ok": True, "updated": updated}
+
+    @app.post("/api/speakers/enroll-wav")
+    async def api_speakers_enroll_wav(name: str, request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        live = current_settings()
+        if not spk_audio.is_speaker_model_present(paths.models, live.speakers.model):
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "detail": (
+                        f"Falta el modelo de voz '{live.speakers.model}'. "
+                        "Descárgalo con `memorylog speakers download-model`."
+                    ),
+                },
+                status_code=409,
+            )
+        raw = await request.body()
+        if not raw:
+            raise HTTPException(400, "Archivo WAV vacío")
+        if len(raw) > 20 * 1024 * 1024:
+            raise HTTPException(413, "El archivo WAV supera el límite de 20 MB")
+        try:
+            samples = spk_audio.read_wav_bytes_16k(raw)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
+        from memorylog.audio.worker import _VAD_PARAMS, _collect_speech, _silero_vad
+
+        speech = _silero_vad(samples, _VAD_PARAMS["system"])
+        clean = _collect_speech(samples, speech) if speech else samples
+        embedder = spk_audio.OnnxSpeakerEmbedder(
+            spk_audio.speaker_model_path(paths.models, live.speakers.model),
+            cpu_threads=live.audio.cpu_threads,
+        )
+        vec = embedder.embed(clean)
+        if vec is None:
+            raise HTTPException(400, "No se detectó suficiente voz útil en el WAV.")
+        dur_ms = int(round(clean.size * 1000 / 16000))
+        try:
+            sp = spk_db.enroll_embedding(
+                paths.db, name, vec, duration_ms=dur_ms, model=live.speakers.model
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        return {
+            "ok": True,
+            "speaker": {
+                "id": sp.id,
+                "name": sp.name,
+                "sample_count": sp.sample_count,
+                "segment_count": sp.segment_count,
+            },
+        }
+
+    @app.post("/api/speakers/{speaker_id}/rename")
+    async def api_speakers_rename(speaker_id: int, request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(body, dict) or not isinstance(body.get("name"), str):
+            raise HTTPException(400, "Falta el nuevo nombre")
+        try:
+            ok = spk_db.rename_speaker(paths.db, speaker_id, body["name"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not ok:
+            raise HTTPException(404, "Perfil de voz no encontrado")
+        return {"ok": True}
+
+    @app.post("/api/speakers/{speaker_id}/merge")
+    async def api_speakers_merge(speaker_id: int, request: Request):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(400, "JSON no válido") from None
+        if not isinstance(body, dict) or body.get("target_id") is None:
+            raise HTTPException(400, "Falta target_id")
+        try:
+            target_id = int(body["target_id"])
+        except (TypeError, ValueError):
+            raise HTTPException(400, "target_id no válido") from None
+        try:
+            moved = spk_db.merge_speakers(paths.db, speaker_id, target_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from None
+        return {"ok": True, "moved": moved}
+
+    @app.post("/api/speakers/{speaker_id}/delete")
+    def api_speakers_delete(speaker_id: int):
+        err = _ensure_v7_db()
+        if err is not None:
+            return err
+        if not spk_db.delete_speaker(paths.db, speaker_id):
+            raise HTTPException(404, "Perfil de voz no encontrado")
+        return {"ok": True}
+
     @app.get("/api/status")
     def api_status():
         last = None
         state = None
+        meeting = False
         ocr = {}
         if paths.db.exists():
             r = Reader(paths.db)
@@ -971,12 +1400,18 @@ def create_app(
                 current = r.open_sessions()
                 state = current[-1].state if current else None
                 ocr = r.ocr_counts()
+                open_fn = getattr(r, "open_meetings", None)
+                try:
+                    meeting = bool(open_fn()) if callable(open_fn) else False
+                except sqlite3.Error:  # older DB without the meetings table
+                    meeting = False
             finally:
                 r.close()
         active = last is not None and now_ms() - last < 60_000
         return {
             "daemon_active": active,
             "state": state,
+            "meeting_active": active and meeting,
             "last_activity": iso(last) if last else None,
             "ocr": ocr,
             "audio_pending": Spool(paths.audio_spool).pending_count()
@@ -989,11 +1424,35 @@ def create_app(
 
 def free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind((HOST, 0))
         return s.getsockname()[1]
 
 
-HOST = "127.0.0.1"
+HOST = launcher.HOST
+
+
+def _listen(port: int) -> socket.socket:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # nobody else may bind our address
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((HOST, port))
+        sock.listen(128)
+    except OSError:
+        sock.close()
+        raise
+    sock.set_inheritable(True)
+    return sock
+
+
+def bind_socket(port: int) -> socket.socket:
+    """Listen on 127.0.0.1:<port>, or on a free port if it is taken (port 0 = free port)."""
+    if port:
+        try:
+            return _listen(port)
+        except OSError as exc:
+            log.warning("ui port %d unavailable (%s), using a free port", port, describe_error(exc))
+    return _listen(0)
 
 
 def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> int:
@@ -1008,11 +1467,19 @@ def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> 
         if open_browser:
             webbrowser.open(launcher.url(existing))
         return 0
-    token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
-    port = free_port()
+    try:
+        token = launcher.load_or_create_secret(paths.root)
+        sock = bind_socket(settings.ui.port)
+    except OSError as exc:
+        log.error("ui could not start: %s", describe_error(exc))
+        launcher.clear_starting(paths.root)
+        return 1
+    csrf = launcher.csrf_for(token)
+    port = sock.getsockname()[1]
+    host_name = settings.ui.host_name
     idle = security.IdleTracker()
     app = create_app(
-        settings, config_path, token, csrf, {f"{HOST}:{port}", f"localhost:{port}"}, idle
+        settings, config_path, token, csrf, launcher.allowed_hosts(port, host_name), idle
     )
     server = uvicorn.Server(
         uvicorn.Config(app, host=HOST, port=port, log_config=None, access_log=False, lifespan="off")
@@ -1021,14 +1488,17 @@ def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> 
     def watchdog() -> None:
         while not server.should_exit:
             time.sleep(5)
-            limit = app.state.settings.ui.idle_exit_min * 60
-            if idle.idle_seconds() > limit:
+            ui_cfg = app.state.settings.ui
+            if ui_cfg.always_on:
+                idle.touch()
+                continue
+            if idle.idle_seconds() > ui_cfg.idle_exit_min * 60:
                 log.info("ui idle, exiting")
                 server.should_exit = True
 
     threading.Thread(target=watchdog, name="ui-idle", daemon=True).start()
-    state = launcher.write_state(paths.root, port, token)
-    log.info("ui listening on %s:%d", HOST, port)
+    state = launcher.write_state(paths.root, port, token, host_name)
+    log.info("ui listening on %s:%d (always_on=%s)", HOST, port, settings.ui.always_on)
     if open_browser:
 
         def _open_when_ready() -> None:
@@ -1037,10 +1507,11 @@ def run_ui(settings: Settings, config_path: Path, open_browser: bool = True) -> 
 
         threading.Thread(target=_open_when_ready, name="ui-browser", daemon=True).start()
     try:
-        server.run()
+        server.run(sockets=[sock])
     except Exception as exc:
         log.error("ui server failed: %s", describe_error(exc))
         return 1
     finally:
+        sock.close()
         launcher.clear_state(paths.root)
     return 0

@@ -116,7 +116,7 @@ class AudioConfig(_Section):
     echo_prefilter: bool = True
     mic_mode: Literal["meetings", "always"] = "meetings"
     meeting_apps: list[str] = Field(
-        default_factory=lambda: ["teams", "zoom", "webex", "skype", "slack"]
+        default_factory=lambda: ["teams", "zoom", "webex", "skype", "slack", "discord"]
     )
     meeting_browsers: list[str] = Field(
         default_factory=lambda: [
@@ -136,6 +136,7 @@ class AudioConfig(_Section):
             r"(?i)\bwebex\b",
             r"(?i)\bjitsi\b",
             r"(?i)\bwhereby\b",
+            r"(?i)\bdiscord\b",
         ]
     )
     meeting_grace_s: float = Field(20.0, ge=0)
@@ -170,8 +171,33 @@ class OcrConfig(_Section):
     max_chars: int = Field(20_000, ge=100)
 
 
+class SpeakersConfig(_Section):
+    enabled: bool = True
+    model: str = "wespeaker-resnet34-lm"
+    threshold: float = Field(0.55, ge=0.1, le=0.99)
+    min_segment_s: float = Field(0.8, ge=0.3, le=10.0)
+    cluster_unknown: bool = True
+    cluster_threshold: float = Field(0.58, ge=0.2, le=0.99)
+    self_name: str = "Tú"
+
+
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_HOST_NAME_RX = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(?:\.{_LABEL})*$")
+
+
 class UiConfig(_Section):
+    always_on: bool = True
+    port: int = Field(80, ge=0, le=65535)
+    host_name: str = "memorylog.localhost"
     idle_exit_min: int = Field(30, ge=1)
+
+    @field_validator("host_name")
+    @classmethod
+    def _valid_host_name(cls, value: str) -> str:
+        value = value.strip().lower().rstrip(".")
+        if value and (not _HOST_NAME_RX.match(value) or value in ("localhost", "127.0.0.1")):
+            raise ValueError("nombre de host no válido (ej. memorylog.localhost)")
+        return value
 
 
 class StorageConfig(_Section):
@@ -189,6 +215,7 @@ class Settings(BaseSettings):
     export: ExportConfig = Field(default_factory=ExportConfig)
     timeline: TimelineConfig = Field(default_factory=TimelineConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
+    speakers: SpeakersConfig = Field(default_factory=SpeakersConfig)
     ocr: OcrConfig = Field(default_factory=OcrConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     storage: StorageConfig = Field(default_factory=StorageConfig)
@@ -294,7 +321,7 @@ echo_prefilter = true      # descartar eco acústico puro del micrófono antes d
 mic_mode = "meetings"      # "meetings": micrófono solo en reuniones; "always": siempre
 # Reunión = una de estas apps usa el micrófono, o un navegador lo usa con una ventana
 # cuyo título encaja con meeting_title_patterns (Meet, Zoom, Teams web...).
-meeting_apps = ["teams", "zoom", "webex", "skype", "slack"]
+meeting_apps = ["teams", "zoom", "webex", "skype", "slack", "discord"]
 meeting_grace_s = 20       # el micrófono sigue abierto N s tras acabar la reunión
 keep_raw_audio = false     # conservar el audio (WAV) tras transcribirlo
 raw_audio_days = 7         # días que se conserva el audio si keep_raw_audio = true
@@ -308,6 +335,15 @@ max_spool_mb = 500         # límite de disco para trozos pendientes en audio_sp
 attribute_process = true   # detectar qué aplicación emitía el sonido
 excerpt_chars = 300        # longitud de los extractos en get_pending
 
+[speakers]
+enabled = true                        # extraer vectores de voz e identificar personas (local)
+model = "wespeaker-resnet34-lm"       # descárgalo con `memorylog speakers download-model`
+threshold = 0.55                      # similitud coseno mínima (0.1-0.99) para identificar una voz
+min_segment_s = 0.8                   # duración mínima (s) de un segmento para generar su vector
+cluster_unknown = true                # agrupar voces sin identificar en llamadas (Voz 1, Voz 2…)
+cluster_threshold = 0.58              # similitud mínima para agrupar una voz desconocida
+self_name = "Tú"                      # etiqueta para tu micrófono en transcripciones de llamadas
+
 [ocr]
 enabled = true             # texto de las capturas nuevas (OCR de Windows, local)
 language = "auto"          # "auto" (idioma de tu perfil) o un código como "es-ES"
@@ -315,7 +351,10 @@ similarity = 0.9           # parecido (0-1) a partir del cual no se guarda el te
 max_chars = 20000
 
 [ui]
-idle_exit_min = 30         # la interfaz web se cierra tras estos minutos sin uso
+always_on = true           # la interfaz arranca con el colector y no se cierra por inactividad
+port = 80                  # 80 = http://memorylog.localhost sin puerto; 0 = puerto libre aleatorio
+host_name = "memorylog.localhost"  # *.localhost sin admin; otro nombre: «memorylog ui-hosts»
+idle_exit_min = 30         # si always_on = false: se cierra tras estos minutos sin uso
 
 [storage]
 # data_dir = "D:/memorylog"   # por defecto %LOCALAPPDATA%/memorylog

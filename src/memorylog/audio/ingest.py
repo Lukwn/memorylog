@@ -7,7 +7,10 @@ import os
 import sqlite3
 from pathlib import Path
 
+import numpy as np
+
 from memorylog.audio.hallucinations import confidence, filter_segments, is_echo
+from memorylog.audio.speakers import match_speaker, pack_embedding, unpack_embedding
 from memorylog.audio.spool import Spool
 from memorylog.logging_setup import describe_error
 from memorylog.timeutil import to_local
@@ -16,8 +19,8 @@ log = logging.getLogger(__name__)
 
 
 def _drop_echoes(
-    store, source: str, rows: list[tuple[int, int, str, float]], window_ms: int
-) -> tuple[list[tuple[int, int, str, float]], int]:
+    store, source: str, rows: list[tuple[int, int, str, float, bytes | None]], window_ms: int
+) -> tuple[list[tuple[int, int, str, float, bytes | None]], int]:
     """Remove the duplicate of speech heard by both the mic and the system audio.
 
     In hybrid meetings the remote participants come through Teams (system audio)
@@ -30,7 +33,7 @@ def _drop_echoes(
         return rows, 0
     removed = 0
     kept = []
-    for start, end, text, conf in rows:
+    for start, end, text, conf, emb in rows:
         lo, hi = start - window_ms, end + window_ms
         if source == "mic":
             if any(is_echo(text, other) for _, other in store.audio_near("system", lo, hi)):
@@ -41,8 +44,17 @@ def _drop_echoes(
                 if is_echo(text, other):
                     store.delete_audio_segment(seg_id)
                     removed += 1
-        kept.append((start, end, text, conf))
+        kept.append((start, end, text, conf, emb))
     return kept, removed
+
+
+def _encode_embedding(raw: list[float] | None) -> bytes | None:
+    if not raw:
+        return None
+    try:
+        return pack_embedding(np.asarray(raw, dtype=np.float32))
+    except ValueError:
+        return None
 
 
 def ingest_results(
@@ -51,6 +63,9 @@ def ingest_results(
     archive_dir: Path | None,
     echo_window_ms: int = 3000,
     min_confidence: float = 0.0,
+    *,
+    speakers_enabled: bool = True,
+    speaker_threshold: float = 0.55,
 ) -> int:
     """Insert finished transcriptions and clean the spool. Idempotent per chunk.
 
@@ -62,15 +77,38 @@ def ingest_results(
         try:
             meta = spool.read_meta(key)
             result = spool.read_result(key)
-            rows = []
+            rows: list[tuple[int, int, str, float, bytes | None]] = []
             for seg in filter_segments(result.segments, min_confidence):
                 start = meta.start_ts + round(seg.start_s * 1000)
                 end = min(meta.end_ts, meta.start_ts + round(seg.end_s * 1000))
-                rows.append((start, max(start, end), seg.text.strip(), confidence(seg)))
+                emb_blob = _encode_embedding(getattr(seg, "embedding", None))
+                rows.append((start, max(start, end), seg.text.strip(), confidence(seg), emb_blob))
             rows, dropped = _drop_echoes(store, meta.source, rows, echo_window_ms)
             echoes += dropped
+
+            profiles = None
+            if (
+                speakers_enabled
+                and meta.source == "system"
+                and any(r[4] is not None for r in rows)
+                and callable(getattr(store, "speaker_profiles", None))
+            ):
+                profiles = store.speaker_profiles()
+
+            db_rows = []
+            for start, end, text, conf, emb_blob in rows:
+                sp_id = None
+                sp_conf = None
+                if emb_blob is not None and profiles:
+                    sp_id, score = match_speaker(
+                        unpack_embedding(emb_blob), profiles, speaker_threshold
+                    )
+                    if sp_id is not None:
+                        sp_conf = round(score, 4)
+                db_rows.append((start, end, text, conf, sp_id, sp_conf, emb_blob))
+
             inserted += store.add_audio_segments(
-                key, meta.source, meta.source_process, result.language, rows
+                key, meta.source, meta.source_process, result.language, db_rows
             )
             if archive_dir is not None:
                 day_dir = archive_dir / f"{to_local(meta.start_ts):%Y-%m-%d}"

@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 
+from memorylog.audio.speakers import cluster_unknown_embeddings, unpack_embedding
 from memorylog.config import TimelineConfig
 from memorylog.models import AudioSegmentRow, SessionRow
 from memorylog.timeutil import fmt_duration, hm, to_local
@@ -305,6 +306,11 @@ class AudioSpan:
     language: str | None
     texts: list[str] = field(default_factory=list)
     speech_ms: int = 0
+    speaker_id: int | None = None
+    speaker_name: str | None = None
+    segment_ids: list[int] = field(default_factory=list)
+    has_embedding: bool = False
+    speaker_manual: bool = False
 
     @property
     def text(self) -> str:
@@ -312,6 +318,8 @@ class AudioSpan:
 
     @property
     def who(self) -> str:
+        if self.speaker_name:
+            return self.speaker_name
         if self.source == "mic":
             return "micrófono"
         return self.process or "audio del sistema"
@@ -325,11 +333,16 @@ def merge_audio(segments: list[AudioSegmentRow], gap_ms: int) -> list[AudioSpan]
             prev is not None
             and prev.source == seg.source
             and prev.process == seg.source_process
+            and prev.speaker_id == seg.speaker_id
+            and prev.speaker_name == seg.speaker_name
             and seg.start_ts - prev.end <= gap_ms
         ):
             prev.end = max(prev.end, seg.end_ts)
             prev.texts.append(seg.transcript)
             prev.speech_ms += seg.duration_ms
+            prev.segment_ids.append(seg.id)
+            prev.has_embedding = prev.has_embedding or seg.has_embedding
+            prev.speaker_manual = prev.speaker_manual or seg.speaker_manual
             if prev.language is None:
                 prev.language = seg.language
             continue
@@ -342,9 +355,49 @@ def merge_audio(segments: list[AudioSegmentRow], gap_ms: int) -> list[AudioSpan]
                 language=seg.language,
                 texts=[seg.transcript],
                 speech_ms=seg.duration_ms,
+                speaker_id=seg.speaker_id,
+                speaker_name=seg.speaker_name,
+                segment_ids=[seg.id],
+                has_embedding=seg.has_embedding,
+                speaker_manual=seg.speaker_manual,
             )
         )
     return spans
+
+
+def annotate_meeting_speakers(
+    segments: list[AudioSegmentRow],
+    embeddings_by_id: dict[int, bytes],
+    *,
+    self_name: str = "Tú",
+    cluster_unknown: bool = True,
+    cluster_threshold: float = 0.58,
+) -> tuple[list[AudioSegmentRow], dict[int, str]]:
+    """Annotate mic segments as `self_name` and cluster unidentified voices into 'Voz N'."""
+    clusters: dict[int, str] = {}
+    if cluster_unknown and embeddings_by_id:
+        items = [
+            (seg.id, unpack_embedding(embeddings_by_id[seg.id]))
+            for seg in sorted(segments, key=lambda s: (s.start_ts, s.id))
+            if (
+                seg.source == "system"
+                and seg.speaker_id is None
+                and seg.speaker_name is None
+                and seg.id in embeddings_by_id
+            )
+        ]
+        if items:
+            clusters = cluster_unknown_embeddings(items, threshold=cluster_threshold)
+
+    annotated: list[AudioSegmentRow] = []
+    for seg in segments:
+        if seg.source == "mic" and not seg.speaker_name and self_name:
+            annotated.append(replace(seg, speaker_name=self_name))
+        elif seg.id in clusters:
+            annotated.append(replace(seg, speaker_name=clusters[seg.id]))
+        else:
+            annotated.append(seg)
+    return annotated, clusters
 
 
 def render_audio_line(span: AudioSpan, excerpt_chars: int) -> str:

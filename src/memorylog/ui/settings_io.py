@@ -30,6 +30,7 @@ SECTIONS: dict[str, str] = {
     "exclusions": "Exclusiones",
     "retention": "Retención",
     "audio": "Audio",
+    "speakers": "Identificación de voces",
     "ocr": "Texto de pantalla (OCR)",
     "export": "Exportación a Markdown",
     "timeline": "Línea de tiempo (MCP)",
@@ -93,6 +94,13 @@ LABELS: dict[str, str] = {
     "audio.worker_stall_s": "Tiempo máximo sin avance del transcriptor (s)",
     "audio.attribute_process": "Detectar la aplicación que suena",
     "audio.excerpt_chars": "Longitud de los extractos en get_pending",
+    "speakers.enabled": "Identificar voces",
+    "speakers.model": "Modelo de vectores de voz",
+    "speakers.threshold": "Similitud mínima para identificar (0.1-0.99)",
+    "speakers.min_segment_s": "Duración mínima de segmento para vector (s)",
+    "speakers.cluster_unknown": "Agrupar voces desconocidas en llamadas",
+    "speakers.cluster_threshold": "Similitud para agrupar voces desconocidas (0.2-0.99)",
+    "speakers.self_name": "Tu nombre en llamadas (micrófono)",
     "ocr.enabled": "OCR activado",
     "ocr.language": "Idioma del OCR",
     "ocr.similarity": "Parecido para considerar repetido (0-1)",
@@ -106,6 +114,9 @@ LABELS: dict[str, str] = {
     "timeline.max_output_chars": "Tope de salida (caracteres)",
     "timeline.fold_micro_switches": "Agrupar cambios breves entre ventanas",
     "hotkey.pause": "Pausar/reanudar",
+    "ui.always_on": "Interfaz siempre activa",
+    "ui.port": "Puerto (80 = sin puerto en la dirección, 0 = aleatorio)",
+    "ui.host_name": "Nombre de la dirección (ej. memorylog.localhost)",
     "ui.idle_exit_min": "Cerrar la interfaz tras (min sin uso)",
 }
 
@@ -181,6 +192,19 @@ DESCRIPTIONS: dict[str, str] = {
     "audio.worker_stall_s": "Reinicia el worker si un trozo tarda más que este límite sin avanzar.",
     "audio.attribute_process": "Identifica qué aplicación emitía el sonido mediante WASAPI/pycaw.",
     "audio.excerpt_chars": "Longitud máxima de cada extracto de audio en resúmenes MCP.",
+    "speakers.enabled": (
+        "Extrae vectores de voz locales de todo el audio del sistema para identificar personas."
+    ),
+    "speakers.model": "Modelo ONNX descargado en local con `memorylog speakers download-model`.",
+    "speakers.threshold": "Similitud coseno mínima para asignar automáticamente una voz conocida.",
+    "speakers.min_segment_s": "Segmentos más cortos que este límite no generan vector de voz.",
+    "speakers.cluster_unknown": (
+        "Agrupa las voces sin perfil como Voz 1, Voz 2… dentro de las llamadas."
+    ),
+    "speakers.cluster_threshold": (
+        "Similitud coseno mínima para juntar segmentos en un mismo Voz N."
+    ),
+    "speakers.self_name": "Etiqueta usada para tu micrófono en transcripciones de llamadas.",
     "ocr.enabled": "Extrae texto de las capturas usando el OCR local integrado en Windows.",
     "ocr.language": "«auto» usa el idioma del perfil o elige un paquete de Windows instalado.",
     "ocr.similarity": "Similitud (0-1) a partir de la cual se omite guardar texto repetido.",
@@ -196,7 +220,17 @@ DESCRIPTIONS: dict[str, str] = {
         "Pliega saltos fugaces entre ventanas para una línea de tiempo más limpia."
     ),
     "hotkey.pause": "Combinación global de Windows (ej. ctrl+alt+shift+p).",
-    "ui.idle_exit_min": "Cierra automáticamente el servidor web local tras estos minutos sin uso.",
+    "ui.always_on": (
+        "El colector arranca la interfaz y la mantiene abierta, lista para un marcador."
+    ),
+    "ui.port": "Si el puerto está ocupado se usa uno libre. Se aplica reiniciando la interfaz.",
+    "ui.host_name": (
+        "Los nombres *.localhost funcionan sin permisos de administrador; cualquier otro "
+        "requiere «memorylog ui-hosts install» (archivo hosts). Vacío = solo 127.0.0.1."
+    ),
+    "ui.idle_exit_min": (
+        "Solo sin «siempre activa»: cierra el servidor web tras estos minutos sin uso."
+    ),
 }
 
 ADVANCED_FIELDS: set[str] = {
@@ -228,6 +262,8 @@ ADVANCED_FIELDS: set[str] = {
     "audio.worker_stall_s",
     "audio.attribute_process",
     "audio.excerpt_chars",
+    "speakers.min_segment_s",
+    "speakers.cluster_threshold",
     "ocr.similarity",
     "ocr.max_chars",
     "export.interval_min",
@@ -308,9 +344,33 @@ def _discover_ocr_languages(current_lang: str) -> tuple[list[str], dict[str, str
     return ordered, labels
 
 
+def _discover_speaker_models(
+    models_root: Path, current_model: str
+) -> tuple[list[str], dict[str, str]]:
+    """Return available ONNX speaker model choices, tagging locally downloaded ones."""
+    from memorylog.audio import speakers as spk_audio
+
+    ordered: list[str] = []
+    labels: dict[str, str] = {}
+    for name in (*spk_audio.SPEAKER_MODELS, current_model):
+        if not name or name in ordered:
+            continue
+        ordered.append(name)
+        present = False
+        try:
+            present = spk_audio.is_speaker_model_present(models_root, name)
+        except Exception:
+            pass
+        labels[name] = f"{name} (descargado)" if present else name
+    return ordered, labels
+
+
 def local_choices(settings: Settings) -> dict[str, tuple[list[str], dict[str, str]]]:
     """Build dynamic dropdown choices from local models and installed Windows OCR packs."""
     models, model_labels = _discover_whisper_models(settings.paths.models, settings.audio.model)
+    spk_models, spk_labels = _discover_speaker_models(
+        settings.paths.models, settings.speakers.model
+    )
     ocr_langs, ocr_labels = _discover_ocr_languages(settings.ocr.language)
     compute = list(_COMPUTE_TYPES)
     if settings.audio.compute_type and settings.audio.compute_type not in compute:
@@ -318,6 +378,7 @@ def local_choices(settings: Settings) -> dict[str, tuple[list[str], dict[str, st
     return {
         "audio.model": (models, model_labels),
         "audio.compute_type": (compute, {c: c for c in compute}),
+        "speakers.model": (spk_models, spk_labels),
         "ocr.language": (ocr_langs, ocr_labels),
     }
 

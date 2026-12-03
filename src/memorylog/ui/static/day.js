@@ -622,13 +622,42 @@ function renderList(vs, ve) {
   }
 }
 
+function formatAudioWho(s) {
+  if (s.speaker_name && s.process) return `${s.speaker_name} (${prettyApp(s.process)})`;
+  return s.who;
+}
+
 function renderTranscript(box, vs, ve) {
   const spans = state.data.audio.filter((s) => s.end >= vs && s.start <= ve);
   if (!spans.length) box.append(el("p", { class: "muted", text: "Sin audio transcrito en este tramo." }));
-  box.append(el("table", { class: "transcript" }, el("tbody", {}, spans.map((s) =>
-    el("tr", { class: "clickable", onclick: () => showDetail(s.start) },
-      el("td", { class: "time", text: `${hhmmss(s.start)}\n${s.who}${s.language ? ` (${s.language})` : ""}` }),
-      el("td", {}, el("p", { text: s.text })))))));
+  box.append(el("table", { class: "transcript" }, el("tbody", {}, spans.map((s) => {
+    const canTag = s.source !== "mic" && (s.has_embedding || s.speaker_id) && s.segment_ids && s.segment_ids.length;
+    const tagBtn = canTag
+      ? el("button", {
+          type: "button",
+          class: "tag-btn",
+          title: "Identificar voz",
+          text: s.speaker_name ? "✎" : "Etiquetar voz",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            openSpeakerPicker({
+              segmentIds: s.segment_ids,
+              currentSpeaker: s.speaker_name,
+              currentSpeakerId: s.speaker_id,
+              reidentifyAllDefault: true,
+              onSaved: () => load(true),
+            });
+          },
+        })
+      : null;
+    return el("tr", { class: "clickable", onclick: () => showDetail(s.start) },
+      el("td", { class: "time" },
+        el("div", { text: hhmmss(s.start) }),
+        el("div", { text: `${formatAudioWho(s)}${s.language ? ` (${s.language})` : ""}` }),
+        tagBtn,
+      ),
+      el("td", {}, el("p", { text: s.text })));
+  }))));
 }
 
 // --- detail ---------------------------------------------------------------------
@@ -789,8 +818,30 @@ async function showDetail(ts, shotId = null) {
   audio.replaceChildren();
   if (!body.audio.length) audio.append(el("p", { class: "muted", text: "Sin audio en ese momento." }));
   for (const a of body.audio) {
+    const canTag = a.source !== "mic" && (a.has_embedding || a.speaker_id) && a.segment_ids && a.segment_ids.length;
+    const tagBtn = canTag
+      ? el("button", {
+          type: "button",
+          class: "tag-btn",
+          title: "Identificar voz",
+          text: a.speaker_name ? "✎" : "Etiquetar",
+          onclick: () => openSpeakerPicker({
+            segmentIds: a.segment_ids,
+            currentSpeaker: a.speaker_name,
+            currentSpeakerId: a.speaker_id,
+            reidentifyAllDefault: true,
+            onSaved: async () => {
+              await load(true);
+              await showDetail(state.cursor);
+            },
+          }),
+        })
+      : null;
     audio.append(el("div", { class: "audio-item" },
-      el("div", { class: "when", text: `${hhmmss(a.start)}–${hhmmss(a.end)} · ${a.who}` }),
+      el("div", { class: "when" },
+        el("span", { text: `${hhmmss(a.start)}–${hhmmss(a.end)} · ${formatAudioWho(a)}` }),
+        tagBtn,
+      ),
       el("div", { text: a.text })));
   }
   if (!lightboxEl.hidden) renderLightbox(body.shot);

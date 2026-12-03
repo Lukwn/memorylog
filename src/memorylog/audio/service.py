@@ -199,6 +199,8 @@ class AudioService:
                     self._archive_dir(),
                     self._echo_ms,
                     self.cfg.min_confidence,
+                    speakers_enabled=self.settings.speakers.enabled,
+                    speaker_threshold=self.settings.speakers.threshold,
                 )
             except Exception as exc:
                 log.warning("final audio ingest failed: %s", describe_error(exc))

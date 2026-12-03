@@ -18,6 +18,7 @@ uv run memorylog autostart on|off|status  # Startup-folder shortcut
 uv run memorylog audio download-model     # the ONLY network call (asks for confirmation)
 uv run memorylog audio status | benchmark FILE.wav [--model M --threads N --device cuda --compute-type float32]
 uv run memorylog ui [--no-browser]        # web UI on 127.0.0.1 (port/token in <data>/ui.json)
+uv run memorylog ui-hosts status|install|remove  # [ui] host_name -> 127.0.0.1 in the hosts file (UAC)
 uv run memorylog ocr status               # OCR state counts and installed Windows OCR languages
 uv run memorylog purge [--from D --to D --process P --pattern RX] [--apply]  # privacy purge (dry-run by default)
 uv run memorylog db stats | vacuum        # DB/disk breakdown or VACUUM + PRAGMA optimize
@@ -49,22 +50,30 @@ Four processes; SQLite DB in WAL mode:
   `SetConsoleCtrlHandler`.
 - **Audio worker** (`audio/worker.py`, `memorylog audio-worker`): low-priority subprocess
   spawned by the daemon when the spool has chunks; loads faster-whisper from a local path
-  (`HF_HUB_OFFLINE=1`), writes `<key>.result.json` into the spool, never touches the DB,
-  exits after `worker_idle_exit_s`.
+  (`HF_HUB_OFFLINE=1`), optionally extracts per-segment ONNX speaker embeddings (`audio/speakers.py`,
+  pure-NumPy Kaldi 80-fbank + `onnxruntime`) for all system audio segments >= `min_segment_s`,
+  writes `<key>.result.json` into the spool, never touches the DB, exits after `worker_idle_exit_s`.
 - **MCP server** (`mcp_server.py`, `mcp` 2.x `MCPServer`): opens the DB read-only
-  (`mode=ro`). Its only write is `advance_cursor` (named cursors via `--cursor`,
-  `MEMORYLOG_CURSOR` or per-call `cursor`, default `claude`). Exposes 12 tools
-  (`get_timeline`, `get_audio_transcript`, `get_screen_text`, `get_screenshot_ocr`,
-  `get_meetings`, `get_meeting_transcript`, `get_context`, `get_stats`, `get_status`,
-  `get_pending`, `search` [with `app`, `sort=recent|relevance`, `after`, quoted phrases],
+  (`mode=ro`), except for narrow validated writes (`advance_cursor`, `update_meeting_meta`,
+  and `db/speakers.py` voice labeling/renaming). Exposes 17 tools (`get_timeline`,
+  `get_audio_transcript`, `get_screen_text`, `get_screenshot_ocr`, `get_meetings`,
+  `get_meeting_transcript`, `update_meeting`, `get_speakers`, `get_unidentified_voices`,
+  `label_speaker`, `rename_speaker`, `get_context`, `get_stats`, `get_status`, `get_pending`,
+  `search` [with `app`, `speaker`, `sort=recent|relevance`, `after`, quoted phrases],
   `mark_processed`). Clients start and kill it at will, so it must never host capture.
-  Tolerates older, unmigrated v1–v5 DBs.
-- **Web UI** (`ui/server.py`, FastAPI + Jinja2, vanilla JS/SVG in `ui/static`): started on
-  demand from the tray (`ui/launcher.py`), 127.0.0.1 only, exits when idle. Reads the DB
+  Tolerates older, unmigrated v1–v6 DBs.
+- **Web UI** (`ui/server.py`, FastAPI + Jinja2, vanilla JS/SVG in `ui/static`): with
+  `[ui] always_on` (default) the daemon's `launcher.UiSupervisor` spawns it at start,
+  respawns it if it dies (30 s check), restarts it when `port`/`host_name` change and stops
+  it on exit; otherwise started on demand from the tray and exits when idle. Binds
+  127.0.0.1:`port` (default 80, falls back to a free port) and accepts the Host
+  `host_name` (default `memorylog.localhost`: loopback without admin; other names need the
+  hosts file via `ui/hosts.py` / `memorylog ui-hosts`). Reads the DB
   read-only; its only writes are `config.toml` via `ui/settings_io.py` (tomlkit, validated,
   atomic) and the narrow `update_meeting_meta()` helper (`db/queries.py`) for user-edited
   meeting `title`/`notes` via CSRF-protected `POST /api/meetings/{id}`. `ui/security.py`:
-  URL token -> HttpOnly SameSite=Strict cookie, Host check, CSRF header on POST, strict CSP
+  URL token (persistent `<data>/ui_secret`; CSRF derived from it) -> 400-day HttpOnly
+  SameSite=Strict cookie, Host check, CSRF header on POST, strict CSP
   (no inline scripts/styles attributes, no CDNs).
 
 Window flow: `probe.py` (Win32) -> `sessionizer.classify` -> `Sessionizer.observe` -> `db/store.py`.
@@ -78,10 +87,12 @@ chunk if an excluded process sounded) -> `spool.py` (wav + json) -> worker -> `i
 Reading/rendering: `db/queries.py` -> `timeline.py` (blocks + `♪` audio spans, compact
 Spanish text) -> MCP / `export_md.py`.
 
-Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 6):
+Data model (`db/schema.py`, migrations via `PRAGMA user_version`, currently 7):
 `window_sessions` (state: active|idle|locked|paused|excluded; non-active rows have NULL
 process/title), `screenshots` (`ocr_state`: none|pending|done|same|missing|error),
-`audio_segments` (UNIQUE(chunk_key, start_ts), `fts_rowid` for O(1) echo FTS deletion),
+`audio_segments` (UNIQUE(chunk_key, start_ts), `fts_rowid` for O(1) echo FTS deletion; v7 adds
+`speaker_id`, `speaker_confidence`, `speaker_manual`, `embedding` BLOB),
+`speakers` / `speaker_samples` (v7: enrolled voice centroids + samples),
 `meetings` (v4: detected calls, app name only; v6 adds `service`, user-editable `title`
 and `notes` idempotently via `PRAGMA table_info`), `cursors` (`last_ts` for sessions,
 `last_audio_id` for audio: transcription lags, so audio uses a contiguous id prefix),

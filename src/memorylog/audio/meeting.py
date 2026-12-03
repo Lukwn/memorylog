@@ -168,6 +168,7 @@ _KNOWN_APPS = {
     "webex": "Webex",
     "skype": "Skype",
     "slack": "Slack",
+    "discord": "Discord",
 }
 
 

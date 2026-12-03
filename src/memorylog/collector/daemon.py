@@ -682,7 +682,7 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
     from memorylog.collector.resources import ResourceSampler
     from memorylog.collector.tray import Tray
     from memorylog.logging_setup import setup_logging
-    from memorylog.ui.launcher import open_ui
+    from memorylog.ui.launcher import UiSupervisor, open_ui
 
     paths = settings.paths
     paths.ensure()
@@ -728,6 +728,7 @@ def run_daemon(settings: Settings, config_path: Path) -> int:
         build_collector_factory(config_path, tray),
         hotkey_factory=HotkeyListener,
         resource_sampler=ResourceSampler(),
+        ui_supervisor=UiSupervisor(config_path),
     )
 
     shutdown_done = threading.Event()

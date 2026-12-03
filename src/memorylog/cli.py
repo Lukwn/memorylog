@@ -51,8 +51,44 @@ def _parser() -> argparse.ArgumentParser:
     bench.add_argument("--beam-size", type=int, default=None)
     bench.add_argument("--show-text", action="store_true")
     sub.add_parser("audio-worker", help=argparse.SUPPRESS)
+
+    spk = sub.add_parser("speakers", help="perfiles de voz e identificación de personas")
+    spk_sub = spk.add_subparsers(dest="speakers_command", required=True)
+    spk_dl = spk_sub.add_parser("download-model", help="descarga el modelo ONNX de voces")
+    spk_dl.add_argument("--model", default=None, help="por defecto, el de config.toml")
+    spk_dl.add_argument("--yes", action="store_true", help="no pedir confirmación")
+    spk_sub.add_parser("status", help="estado del modelo de voz y perfiles")
+    spk_sub.add_parser("list", help="lista los perfiles de voz registrados")
+    spk_enroll = spk_sub.add_parser("enroll", help="registra una voz desde ficheros WAV")
+    spk_enroll.add_argument("name", help="nombre de la persona")
+    spk_enroll.add_argument("files", nargs="+", type=Path, help="ficheros WAV PCM de 16 bits")
+    spk_rename = spk_sub.add_parser("rename", help="cambia el nombre de un perfil")
+    spk_rename.add_argument("old_name", help="nombre actual")
+    spk_rename.add_argument("new_name", help="nombre nuevo")
+    spk_merge = spk_sub.add_parser("merge", help="fusiona un perfil en otro")
+    spk_merge.add_argument("source_name", help="perfil origen (se eliminará)")
+    spk_merge.add_argument("target_name", help="perfil destino")
+    spk_del = spk_sub.add_parser("delete", help="elimina un perfil de voz")
+    spk_del.add_argument("name", help="nombre del perfil")
+    spk_reid = spk_sub.add_parser("reidentify", help="re-identifica segmentos guardados")
+    spk_reid.add_argument(
+        "--from", dest="from_ts", default=None, help="inicio ISO 8601 o YYYY-MM-DD"
+    )
+    spk_reid.add_argument("--to", dest="to_ts", default=None, help="fin ISO 8601 o YYYY-MM-DD")
+    spk_reid.add_argument(
+        "--all",
+        action="store_true",
+        help="reevaluar también segmentos ya asignados automáticamente",
+    )
+
     ui = sub.add_parser("ui", help="interfaz web local (127.0.0.1)")
     ui.add_argument("--no-browser", action="store_true", help="no abrir el navegador")
+    ui_hosts = sub.add_parser(
+        "ui-hosts",
+        help="asocia [ui] host_name a 127.0.0.1 en el archivo hosts (innecesario con *.localhost)",
+    )
+    ui_hosts.add_argument("action", choices=["status", "install", "remove"])
+    ui_hosts.add_argument("--no-elevate", action="store_true", help=argparse.SUPPRESS)
     ocr = sub.add_parser("ocr", help="estado del OCR de las capturas")
     ocr.add_argument("action", choices=["status"])
     purge = sub.add_parser(
@@ -168,10 +204,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "audio-worker":
         return _audio_worker(settings)
 
+    if args.command == "speakers":
+        return _speakers_command(args, settings)
+
     if args.command == "ui":
         from memorylog.ui.server import run_ui
 
         return run_ui(settings, config_path, open_browser=not args.no_browser)
+
+    if args.command == "ui-hosts":
+        return _ui_hosts_command(args, settings, config_path)
 
     if args.command == "ocr":
         return _ocr_status(settings)
@@ -341,9 +383,14 @@ def _read_wav_16k(path: Path):
 
 def _audio_worker(settings) -> int:
     from memorylog.audio import models
+    from memorylog.audio.speakers import (
+        OnnxSpeakerEmbedder,
+        is_speaker_model_present,
+        speaker_model_path,
+    )
     from memorylog.audio.spool import Spool
     from memorylog.audio.worker import run_worker, set_low_priority, whisper_transcriber
-    from memorylog.logging_setup import setup_logging
+    from memorylog.logging_setup import describe_error, setup_logging
 
     models.force_offline()
     setup_logging(settings.paths.logs, "audio-worker.log")
@@ -351,14 +398,219 @@ def _audio_worker(settings) -> int:
     logging.getLogger("faster_whisper").setLevel(logging.WARNING)
     set_low_priority()
     cfg = settings.audio
+    spk_cfg = settings.speakers
     if not models.is_present(settings.paths.models, cfg.model):
         return 3
 
     def factory():
-        return whisper_transcriber(models.load(settings.paths.models, cfg), cfg)
+        embedder = None
+        if spk_cfg.enabled and is_speaker_model_present(settings.paths.models, spk_cfg.model):
+            try:
+                embedder = OnnxSpeakerEmbedder(
+                    speaker_model_path(settings.paths.models, spk_cfg.model),
+                    cpu_threads=models.effective_cpu_threads(cfg),
+                )
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "speaker embedder disabled: %s", describe_error(exc)
+                )
+        return whisper_transcriber(
+            models.load(settings.paths.models, cfg),
+            cfg,
+            embedder=embedder,
+            min_speaker_segment_s=spk_cfg.min_segment_s,
+        )
 
     run_worker(Spool(settings.paths.audio_spool), factory, cfg.worker_idle_exit_s)
     return 0
+
+
+def _speakers_command(args, settings) -> int:
+    from memorylog.audio import speakers as spk_audio
+    from memorylog.audio.worker import _VAD_PARAMS, _collect_speech, _silero_vad
+    from memorylog.db import speakers as spk_db
+    from memorylog.db.queries import Reader
+    from memorylog.db.store import Store
+    from memorylog.timeutil import parse_time
+
+    spk_cfg = settings.speakers
+    models_root = settings.paths.models
+    db_path = settings.paths.db
+    cmd = args.speakers_command
+
+    if cmd == "download-model":
+        name = args.model or spk_cfg.model
+        if name not in spk_audio.SPEAKER_MODELS:
+            opts = ", ".join(spk_audio.SPEAKER_MODELS)
+            _print(f"Modelo de voz desconocido: '{name}'. Opciones: {opts}")
+            return 2
+        spec = spk_audio.SPEAKER_MODELS[name]
+        dest = spk_audio.speaker_model_path(models_root, name)
+        _print(
+            f"Se va a descargar el modelo de voz '{name}' (~{spec['approx_mb']} MB)"
+            f" desde Hugging Face ({spec['repo']}) a {dest}.\n"
+            "Es una descarga explícita sin telemetría."
+        )
+        if not args.yes and input("¿Continuar? [s/N] ").strip().lower() not in (
+            "s",
+            "si",
+            "sí",
+            "y",
+        ):
+            print("Cancelado.")
+            return 1
+        spk_audio.download_speaker_model(models_root, name)
+        ok = spk_audio.is_speaker_model_present(models_root, name)
+        _print("Modelo de voz descargado." if ok else "La descarga no está completa.")
+        return 0 if ok else 1
+
+    if cmd == "status":
+        present = spk_audio.is_speaker_model_present(models_root, spk_cfg.model)
+        lines = [
+            f"Voces: {'activado' if spk_cfg.enabled else 'desactivado'}"
+            f" · umbral {spk_cfg.threshold:.2f} · mínimo {spk_cfg.min_segment_s:.1f} s",
+            f"Modelo '{spk_cfg.model}': {'presente' if present else 'NO descargado'}"
+            f" en {spk_audio.speaker_model_path(models_root, spk_cfg.model)}",
+        ]
+        if db_path.exists():
+            r = Reader(db_path)
+            try:
+                stats = r.speaker_stats()
+            finally:
+                r.close()
+            lines.append(
+                f"Perfiles registrados: {stats['speakers']}"
+                f" · segmentos con vector: {stats['with_embedding']}"
+                f" · identificados: {stats['identified']}"
+            )
+        else:
+            lines.append("Base de datos: aún no creada.")
+        _print("\n".join(lines))
+        return 0
+
+    if cmd == "list":
+        if not db_path.exists():
+            _print("Aún no existe la base de datos.")
+            return 0
+        r = Reader(db_path)
+        try:
+            items = r.speakers_list()
+        finally:
+            r.close()
+        if not items:
+            _print("No hay perfiles de voz registrados.")
+            return 0
+        lines = [f"{len(items)} perfiles de voz:"]
+        for s in items:
+            lines.append(
+                f"  #{s.id} {s.name} · {s.sample_count} muestras · {s.segment_count} segmentos"
+            )
+        _print("\n".join(lines))
+        return 0
+
+    if cmd == "enroll":
+        if not spk_audio.is_speaker_model_present(models_root, spk_cfg.model):
+            _print(
+                f"Falta el modelo de voz '{spk_cfg.model}':"
+                f" ejecuta `memorylog speakers download-model --model {spk_cfg.model}`."
+            )
+            return 1
+        # Ensure DB exists and is migrated to v7 before enrolling.
+        Store(db_path).close()
+        embedder = spk_audio.OnnxSpeakerEmbedder(
+            spk_audio.speaker_model_path(models_root, spk_cfg.model),
+            cpu_threads=settings.audio.cpu_threads,
+        )
+        added = 0
+        row = None
+        for wav_path in args.files:
+            try:
+                samples = spk_audio.read_wav_file_16k(wav_path)
+            except (OSError, ValueError) as exc:
+                _print(f"Error leyendo {wav_path}: {exc}")
+                return 2
+            speech = _silero_vad(samples, _VAD_PARAMS["system"])
+            clean = _collect_speech(samples, speech) if speech else samples
+            vec = embedder.embed(clean)
+            if vec is None:
+                _print(
+                    f"No se pudo extraer vector de voz útil de {wav_path} (muy corto o silencio)."
+                )
+                return 2
+            dur_ms = int(round(clean.size * 1000 / 16000))
+            try:
+                row = spk_db.enroll_embedding(
+                    db_path, args.name, vec, duration_ms=dur_ms, model=spk_cfg.model
+                )
+            except ValueError as exc:
+                _print(str(exc))
+                return 2
+            added += 1
+        assert row is not None
+        _print(
+            f"Registradas {added} muestra(s) para '{row.name}'"
+            f" (#{row.id}, total {row.sample_count} muestras)."
+        )
+        return 0
+
+    if not db_path.exists():
+        _print("Aún no existe la base de datos.")
+        return 0
+
+    if cmd == "rename":
+        target = spk_db.get_speaker_by_name(db_path, args.old_name)
+        if target is None:
+            _print(f"No existe el perfil '{args.old_name}'.")
+            return 1
+        try:
+            spk_db.rename_speaker(db_path, target.id, args.new_name)
+        except ValueError as exc:
+            _print(str(exc))
+            return 2
+        _print(f"Perfil renombrado a '{args.new_name.strip()}'.")
+        return 0
+
+    if cmd == "merge":
+        src = spk_db.get_speaker_by_name(db_path, args.source_name)
+        dst = spk_db.get_speaker_by_name(db_path, args.target_name)
+        if src is None or dst is None:
+            _print("No se encontró alguno de los perfiles indicados.")
+            return 1
+        try:
+            moved = spk_db.merge_speakers(db_path, src.id, dst.id)
+        except (ValueError, LookupError) as exc:
+            _print(str(exc))
+            return 2
+        _print(f"Perfil '{src.name}' fusionado en '{dst.name}' ({moved} segmentos movidos).")
+        return 0
+
+    if cmd == "delete":
+        target = spk_db.get_speaker_by_name(db_path, args.name)
+        if target is None:
+            _print(f"No existe el perfil '{args.name}'.")
+            return 1
+        spk_db.delete_speaker(db_path, target.id)
+        _print(f"Perfil '{target.name}' eliminado.")
+        return 0
+
+    if cmd == "reidentify":
+        try:
+            start_ms = parse_time(args.from_ts) if args.from_ts else None
+            end_ms = parse_time(args.to_ts, is_end=True) if args.to_ts else None
+        except ValueError:
+            _print("Fecha no válida: usa ISO 8601 o YYYY-MM-DD.")
+            return 2
+        updated = spk_db.reidentify_segments(
+            db_path,
+            start_ts=start_ms,
+            end_ts=end_ms,
+            threshold=spk_cfg.threshold,
+            only_unassigned=not args.all,
+        )
+        _print(f"Re-identificación completada: {updated} segmento(s) actualizado(s).")
+        return 0
+
+    return 1
 
 
 def _fmt_bytes(n: int) -> str:
@@ -486,6 +738,7 @@ def _db_command(args, settings) -> int:
             f"  screenshots: {stats['screenshots']}",
             f"  audio_segments: {stats['audio_segments']}",
             f"  meetings: {stats['meetings']}",
+            f"  speakers: {stats['speakers']}",
             f"  search_fts: {stats['search_fts']}",
             f"  cursors: {stats['cursors']}",
             "Uso de disco en carpeta de datos:",
@@ -626,6 +879,47 @@ def _doctor_command(config_path: Path) -> int:
     else:
         lines.append("  [INFO] Audio: desactivado en configuración")
 
+    if settings.speakers.enabled:
+        from memorylog.audio import speakers as spk_audio
+
+        spk_present = spk_audio.is_speaker_model_present(
+            settings.paths.models, settings.speakers.model
+        )
+        spk_tag = "OK" if spk_present else "INFO"
+        spk_count = 0
+        if db_path.exists():
+            try:
+                r = Reader(db_path)
+                try:
+                    spk_count = r.speaker_stats()["speakers"]
+                finally:
+                    r.close()
+            except sqlite3.Error:
+                pass
+        lines.append(
+            f"  [{spk_tag}] Voces: modelo '{settings.speakers.model}'"
+            f" ({'presente' if spk_present else 'no descargado'})"
+            f" · {spk_count} perfiles"
+        )
+    else:
+        lines.append("  [INFO] Voces: desactivado en configuración")
+
+    from memorylog.ui import launcher as ui_launcher
+
+    ui_cfg = settings.ui
+    ui_state = ui_launcher.live_state(settings.paths.root)
+    mode = "siempre activa" if ui_cfg.always_on else f"bajo demanda ({ui_cfg.idle_exit_min} min)"
+    if ui_state is not None:
+        lines.append(f"  [OK] Interfaz web: {mode} · {ui_launcher.base_url(ui_state)}")
+    else:
+        tag = "AVISO" if ui_cfg.always_on else "INFO"
+        lines.append(f"  [{tag}] Interfaz web: {mode} · no está en marcha")
+    if ui_cfg.host_name and not ui_launcher.resolves_to_loopback(ui_cfg.host_name):
+        lines.append(
+            f"  [AVISO] {ui_cfg.host_name} no resuelve a 127.0.0.1:"
+            " ejecuta «memorylog ui-hosts install»"
+        )
+
     try:
         from memorylog.collector import autostart
 
@@ -648,6 +942,86 @@ def _doctor_command(config_path: Path) -> int:
 
     _print("\n".join(lines))
     return 0 if ok else 1
+
+
+def _ui_hosts_command(args, settings, config_path: Path) -> int:
+    from memorylog.ui import hosts, launcher
+
+    name = settings.ui.host_name
+    if not name:
+        _print("[ui] host_name está vacío: la interfaz solo usa 127.0.0.1.")
+        return 1 if args.action != "status" else 0
+    path = hosts.hosts_path()
+    try:
+        text = hosts.read_hosts(path)
+    except OSError as exc:
+        _print(f"No se pudo leer {path} ({type(exc).__name__}).")
+        return 1
+    port = settings.ui.port
+    address = f"http://{name}/" if port == 80 else f"http://{name}:{port}/"
+    if launcher.is_localhost_name(name) and args.action != "status":
+        _print(
+            f"{name} ya apunta a 127.0.0.1 sin tocar el archivo hosts (los nombres *.localhost "
+            f"son siempre locales). Dirección: {address}"
+        )
+        return 0
+
+    if args.action == "status":
+        state = launcher.live_state(settings.paths.root)
+        lines = [
+            f"Entrada en hosts ({path}): {'sí' if hosts.has_entry(text, name) else 'no'}",
+            f"{name} resuelve a 127.0.0.1: {'sí' if launcher.resolves_to_loopback(name) else 'no'}",
+            "Interfaz: "
+            + (f"en marcha en {launcher.base_url(state)}" if state else "no está en marcha"),
+        ]
+        if state and int(state["port"]) != port and port:
+            lines.append(f"(puerto {port} ocupado al arrancar; usa el puerto {state['port']})")
+        _print("\n".join(lines))
+        return 0
+
+    if args.action == "install":
+        if hosts.has_entry(text, name):
+            hosts.flush_dns()
+            _print(f"{name} ya apunta a 127.0.0.1. Dirección: {address}")
+            return 0
+        if others := hosts.conflicting(text, name):
+            _print(
+                f"El archivo hosts ya asocia {name} a {', '.join(others)}. "
+                "Quita esa línea o cambia [ui] host_name."
+            )
+            return 1
+        new_text = hosts.with_entry(text, name)
+    else:
+        new_text = hosts.without_entry(text, name)
+        if new_text == text:
+            _print(f"No hay ninguna entrada de memorylog para {name} en el archivo hosts.")
+            return 0
+
+    if not hosts.is_admin():
+        if args.no_elevate:
+            return 1
+        _print("Hace falta permiso de administrador: acepta el aviso de Windows (UAC)…")
+        code = hosts.run_elevated(
+            ["--config", str(config_path), "ui-hosts", args.action, "--no-elevate"]
+        )
+        if code is None:
+            _print("Cancelado: no se ha modificado el archivo hosts.")
+            return 1
+        if code != 0:
+            _print(f"No se pudo modificar el archivo hosts (código {code}).")
+            return 1
+    else:
+        try:
+            hosts.write_hosts(new_text, path)
+        except OSError as exc:
+            _print(f"No se pudo escribir {path} ({type(exc).__name__}).")
+            return 1
+        hosts.flush_dns()
+    if args.action == "install":
+        _print(f"Hecho: {name} -> 127.0.0.1. Abre {address} (o el menú «Abrir interfaz»).")
+    else:
+        _print(f"Hecho: eliminada la entrada de {name} del archivo hosts.")
+    return 0
 
 
 def _mcp_config_command() -> int:

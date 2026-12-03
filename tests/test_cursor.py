@@ -6,7 +6,14 @@ from conftest import MIN, T0
 import memorylog.mcp_server as mcp_mod
 from memorylog.config import TimelineConfig
 from memorylog.db.queries import Reader, advance_cursor, update_meeting_meta
-from memorylog.db.schema import MIGRATIONS, SCHEMA_VERSION, _migrate_v6, connect, migrate
+from memorylog.db.schema import (
+    MIGRATIONS,
+    SCHEMA_VERSION,
+    _migrate_v6,
+    _migrate_v7,
+    connect,
+    migrate,
+)
 from memorylog.db.store import Store
 from memorylog.mcp_server import Tools
 from memorylog.models import Activity
@@ -177,7 +184,7 @@ def test_schema_v4_to_v5_migration_fts_rowid_and_optimize(tmp_path):
         (old_id, T0),
     )
     conn.commit()
-    assert migrate(conn) == SCHEMA_VERSION == 6
+    assert migrate(conn) == SCHEMA_VERSION == 7
     indexes = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
     }
@@ -244,7 +251,7 @@ def test_schema_v5_to_v6_idempotent_and_meeting_meta(tmp_path):
     # Pre-add one column to ensure _migrate_v6 is truly idempotent via PRAGMA table_info.
     conn.execute("ALTER TABLE meetings ADD COLUMN service TEXT")
     conn.commit()
-    assert migrate(conn) == 6
+    assert migrate(conn) == SCHEMA_VERSION == 7
     _migrate_v6(conn)  # calling again is a safe no-op
     cols = {r[1] for r in conn.execute("PRAGMA table_info(meetings)").fetchall()}
     assert {"service", "title", "notes"} <= cols
@@ -277,3 +284,25 @@ def test_schema_v5_to_v6_idempotent_and_meeting_meta(tmp_path):
     m2 = r.meeting_by_id(mid)
     assert m2 is not None and m2.title is None and m2.notes is None
     r.close()
+
+
+def test_schema_v6_to_v7_idempotent(tmp_path):
+    db = tmp_path / "v6.db"
+    conn = connect(db)
+    for v in range(1, 7):
+        if v == 6:
+            _migrate_v6(conn)
+        else:
+            conn.executescript(f"BEGIN;\n{MIGRATIONS[v]}\nPRAGMA user_version={v};\nCOMMIT;")
+    # Pre-add one column to verify _migrate_v7 is idempotent via PRAGMA table_info.
+    conn.execute("ALTER TABLE audio_segments ADD COLUMN speaker_confidence REAL")
+    conn.commit()
+    assert migrate(conn) == SCHEMA_VERSION == 7
+    _migrate_v7(conn)  # calling again is a safe no-op
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(audio_segments)").fetchall()}
+    assert {"speaker_id", "speaker_confidence", "speaker_manual", "embedding"} <= cols
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    assert {"speakers", "speaker_samples"} <= tables
+    conn.close()

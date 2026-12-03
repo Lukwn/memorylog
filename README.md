@@ -64,6 +64,7 @@ uv run memorylog daemon          # colector con icono en la bandeja
 uv run memorylog timeline        # línea de tiempo de hoy en la consola (--all para día completo)
 uv run memorylog export          # regenera el Markdown de hoy
 uv run memorylog ui              # interfaz web (también desde la bandeja)
+uv run memorylog ui-hosts install  # solo para un host_name que no sea *.localhost (UAC)
 uv run memorylog ocr status      # estado del OCR de las capturas
 uv run memorylog doctor          # diagnóstico (config, BD, OCR, audio, disco)
 uv run memorylog db stats        # filas por tabla y uso de disco (o `db vacuum` para compactar)
@@ -217,6 +218,29 @@ uv run memorylog audio benchmark grabacion.wav --model large-v3-turbo --threads 
 uv run memorylog audio benchmark grabacion.wav --device cuda --compute-type float32
 ```
 
+### Identificación de voces (`[speakers]`)
+
+Opcionalmente, tras transcribir cualquier audio del sistema (Discord, YouTube, juegos, reuniones…),
+`audio-worker` puede extraer un vector de voz (embedding ONNX local con `onnxruntime`) por cada
+segmento de al menos `min_segment_s` (0,8 s) y compararlo con los perfiles registrados:
+
+- **Descarga explícita**: `uv run memorylog speakers download-model` (~26 MB, `wespeaker-resnet34-lm`
+  por defecto en `models\speakers\`). Sin él, la transcripción funciona igual sin vectores.
+- **Etiquetado sin guardar WAVs**: el vector (~1 KB) se guarda en `audio_segments.embedding`, así
+  que puedes identificar o corregir voces a posteriori desde la interfaz web (**Día → Transcripción**,
+  **Reuniones** o **Voces**), guardar ese vector como muestra de la persona y re-identificar el resto
+  del historial con `reidentify`.
+- **Voces sin perfil en llamadas**: en **Reuniones** y `get_meeting_transcript`, los tramos sin
+  identificar se agrupan como `Voz 1`, `Voz 2`… para poder etiquetar toda la intervención de golpe.
+
+```powershell
+uv run memorylog speakers download-model          # descarga el modelo ONNX de voces (~26 MB)
+uv run memorylog speakers status                  # estado del modelo, perfiles y segmentos con vector
+uv run memorylog speakers list                    # lista los perfiles guardados
+uv run memorylog speakers enroll Carlos clip.wav  # registra o refuerza un perfil desde WAV (16-bit)
+uv run memorylog speakers reidentify [--all]      # re-identifica segmentos guardados
+```
+
 ### Texto de pantalla (OCR)
 
 Cada captura nueva que se guarda (ya deduplicada) pasa por el **OCR integrado de Windows**
@@ -234,9 +258,24 @@ Se hace en un hilo del daemon con prioridad baja y tarda unos 190 ms por captura
 
 ### Interfaz web
 
-Menú de la bandeja → **Abrir interfaz** (o `memorylog ui`). Arranca un proceso aparte que
-escucha **solo en `127.0.0.1`**, en un puerto libre, y abre el navegador. Se cierra solo
-tras 30 minutos sin uso (`[ui] idle_exit_min`). Si ya está abierta, solo abre otra pestaña.
+La interfaz está **siempre activa** en **<http://memorylog.localhost>**: el colector la
+arranca en un proceso aparte, la vuelve a lanzar si se cae y la cierra al salir. Escucha
+**solo en `127.0.0.1`** (puerto 80), así que no es accesible desde la red.
+
+Los nombres `*.localhost` apuntan siempre al propio equipo (Windows y los navegadores
+los resuelven solos), así que no hace falta tocar nada ni tener permisos de administrador.
+Si prefieres otro nombre (p. ej. `memorylog.local`), cámbialo en `[ui] host_name` y
+añádelo al archivo `hosts` con `memorylog ui-hosts install` (pide permiso de administrador).
+
+La primera vez en cada navegador entra desde la bandeja → **Abrir interfaz** (o
+`memorylog ui`): el enlace lleva un token que se guarda como cookie durante 400 días, y a
+partir de ahí basta con el marcador. Si el navegador la toma como una búsqueda, escribe
+`memorylog.localhost/` (con la barra) o `http://memorylog.localhost`.
+
+`[ui]` en `config.toml`: `always_on` (con `false` vuelve al modo bajo demanda, que se cierra
+tras `idle_exit_min` minutos sin uso), `port` (si está ocupado usa uno libre; `0` =
+aleatorio) y `host_name` (vacío = solo `127.0.0.1`). Para revocar el acceso de todos los
+navegadores, borra `ui_secret` de la carpeta de datos y reinicia memorylog.
 
 - **Día**: se encuadra solo en tu **jornada** (de la primera a la última actividad real,
   sin el bloqueo nocturno), con botones para Mañana, Tarde, Última hora y Día completo.
@@ -300,6 +339,7 @@ En `%LOCALAPPDATA%\memorylog\` (se puede cambiar con `[storage] data_dir`):
 | `models\` | modelo de Whisper descargado |
 | `daily\AAAA-MM-DD.md` | exportación diaria (carpeta configurable con `[export] dir`) |
 | `ui.json` | puerto y token de la interfaz mientras está abierta |
+| `ui_secret` | token de acceso a la interfaz (bórralo para revocar las cookies) |
 | `logs\` | `daemon.log`, `mcp.log`, `audio-worker.log` y `ui.log`, rotados (5 × 1 MB) |
 
 **Retención y borrado retroactivo**: una vez al día se borran las imágenes con más de
@@ -338,8 +378,13 @@ colector no esté en marcha, pero entonces no hay datos nuevos.
 |---|---|
 | `get_timeline(start, end?, after?)` | Actividad del rango, fusionada en bloques por aplicación, con reuniones `📞`, líneas `♪` de audio intercaladas y totales. `start`/`end` en ISO 8601 o `AAAA-MM-DD` (día completo), en hora local. |
 | `get_meetings(start, end?, after?)` | Lista las reuniones detectadas en el rango con su `#id`, duración, aplicación, número de segmentos y extracto del audio. |
-| `get_meeting_transcript(meeting_id, after?)` | Transcripción completa de una reunión concreta (`#id` devuelto por `get_meetings`), paginada si es larga. |
-| `get_audio_transcript(start, end?, after?)` | Texto completo del audio del rango, en párrafos por fuente y aplicación. Avisa si quedan trozos pendientes de transcribir en cola. |
+| `get_meeting_transcript(meeting_id, after?, include_ids?)` | Transcripción completa de una reunión concreta (`#id` devuelto por `get_meetings`), paginada si es larga. |
+| `update_meeting(meeting_id, title?, notes?)` | Actualiza el título y/o resumen/notas de una reunión (visible en la web y en el Markdown). |
+| `get_audio_transcript(start, end?, after?, speaker?, include_ids?)` | Texto completo del audio del rango, en párrafos por persona/fuente y aplicación (filtrable por `speaker`). Avisa si quedan trozos pendientes de transcribir en cola. |
+| `get_speakers()` | Lista los perfiles de voz registrados con su número de muestras y segmentos atribuidos. |
+| `get_unidentified_voices(start?, end?, limit?)` | Lista segmentos recientes con vector de voz sin identificar (`#id`, hora, app y texto) de cualquier aplicación. |
+| `label_speaker(name, segment_ids? \| meeting_id+voice_label, ...)` | Asigna un nombre a segmentos o a `Voz N` en una reunión, guarda su vector y re-identifica voces coincidentes. |
+| `rename_speaker(old_name, new_name)` | Renombra un perfil de voz existente conservando sus muestras y segmentos. |
 | `get_screen_text(start, end?, after?)` | Texto OCR de las capturas del rango: una línea por captura con hora, `#id`, monitor y aplicación. Omite las repetidas y trunca cada texto a 600 caracteres. |
 | `get_screenshot_ocr(shot_id)` | Texto OCR completo (sin truncar) y metadatos de una captura concreta (`#id`). |
 | `get_context(ts, minutes=5)` | Contexto alrededor de un instante (`ts ± minutes`, 1–60): reuniones, bloques de ventana, audio completo y OCR más cercano en una sola llamada (ideal tras `search`). |
@@ -460,7 +505,7 @@ OCR e interfaz:
 | Proceso | Medida | Resultado |
 |---|---|---|
 | OCR de Windows (hilo del daemon, prioridad baja) | 10 capturas reales de 1280 px | 190 ms por captura de media (máx. 230 ms), unos 1.300 caracteres, +16 MB de RAM |
-| Interfaz web (proceso aparte, solo mientras está abierta) | en uso | 64 MB RSS |
+| Interfaz web (proceso aparte, siempre activa por defecto) | en uso | 64 MB RSS, ~0 % CPU en reposo |
 
 Con capturas cada 10 s, el OCR supone como mucho un 2 % de un núcleo, y menos con la
 deduplicación. El texto ocupa unos 0,5 MB por hora activa entre texto e índice.
@@ -513,8 +558,8 @@ que conservan comentarios y escucha solo en `127.0.0.1`.
   por ruta, con `HF_HUB_OFFLINE=1`.
 - **OCR de Windows en lugar de RapidOCR**: viene con el sistema y con el idioma ya
   instalado. RapidOCR añadiría unos 15 MB de modelos sin mejorar el resultado aquí.
-- **Interfaz en un proceso aparte y bajo demanda**: el daemon no carga FastAPI ni
-  mantiene un puerto abierto; la interfaz solo existe mientras la usas.
+- **Interfaz en un proceso aparte**: el daemon no carga FastAPI; solo la supervisa
+  (comprueba cada 30 s que siga viva). Con `always_on = false` solo existe mientras la usas.
 - **tomlkit** para escribir `config.toml` sin perder los comentarios.
 
 ### Limitaciones conocidas

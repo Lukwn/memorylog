@@ -9,9 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from memorylog.db.schema import connect, migrate
+from memorylog.db.speakers import load_profiles_conn, recompute_centroid
 from memorylog.logging_setup import describe_error
 from memorylog.models import Activity
-from memorylog.timeutil import to_local
+from memorylog.timeutil import now_ms, to_local
 
 log = logging.getLogger(__name__)
 _SQL_CHUNK = 400
@@ -184,16 +185,32 @@ class Store:
         source: str,
         source_process: str | None,
         language: str | None,
-        segments: list[tuple[int, int, str, float | None]],
+        segments: list[tuple],
     ) -> int:
-        """Insert (start_ts, end_ts, text, confidence) rows; re-ingesting a chunk is a no-op."""
+        """Insert audio segment rows (4-tuples or 7-tuples with speaker/embedding); idempotent."""
         inserted = 0
         with self._lock, self._conn:
-            for start_ts, end_ts, text, confidence in segments:
+            for item in segments:
+                if len(item) == 4:
+                    start_ts, end_ts, text, confidence = item
+                    speaker_id = speaker_confidence = embedding = None
+                elif len(item) == 7:
+                    (
+                        start_ts,
+                        end_ts,
+                        text,
+                        confidence,
+                        speaker_id,
+                        speaker_confidence,
+                        embedding,
+                    ) = item
+                else:
+                    raise ValueError(f"Expected 4 or 7 elements per audio segment, got {len(item)}")
                 cur = self._conn.execute(
                     "INSERT OR IGNORE INTO audio_segments (start_ts, end_ts, source,"
-                    " source_process, transcript, language, confidence, chunk_key)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    " source_process, transcript, language, confidence, chunk_key,"
+                    " speaker_id, speaker_confidence, embedding)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         start_ts,
                         end_ts,
@@ -203,6 +220,9 @@ class Store:
                         language,
                         confidence,
                         chunk_key,
+                        speaker_id,
+                        speaker_confidence,
+                        embedding,
                     ),
                 )
                 if cur.rowcount:
@@ -217,6 +237,10 @@ class Store:
                         (fts_cur.lastrowid, seg_id),
                     )
         return inserted
+
+    def speaker_profiles(self):
+        with self._lock:
+            return load_profiles_conn(self._conn)
 
     def audio_near(self, source: str, start_ts: int, end_ts: int) -> list[tuple[int, str]]:
         """(id, transcript) of `source` segments overlapping [start_ts, end_ts]."""
@@ -503,6 +527,22 @@ class Store:
                     )
                 for batch in _chunks(audio_ids):
                     ph = ",".join("?" * len(batch))
+                    affected_speakers = {
+                        int(r["speaker_id"])
+                        for r in self._conn.execute(
+                            f"SELECT DISTINCT speaker_id FROM speaker_samples"
+                            f" WHERE source_segment_id IN ({ph})",
+                            batch,
+                        ).fetchall()
+                    }
+                    if affected_speakers:
+                        self._conn.execute(
+                            f"DELETE FROM speaker_samples WHERE source_segment_id IN ({ph})",
+                            batch,
+                        )
+                        now = now_ms()
+                        for sp_id in affected_speakers:
+                            recompute_centroid(self._conn, sp_id, now)
                     self._conn.execute(f"DELETE FROM audio_segments WHERE id IN ({ph})", batch)
                 for batch in _chunks(session_ids):
                     ph = ",".join("?" * len(batch))
